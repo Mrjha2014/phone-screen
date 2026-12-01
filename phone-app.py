@@ -426,6 +426,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._phone_hold = 0
         self._external = False
         self._pulse_n = 0
+        self._preview_style = None
+        self._preview_size = None
         self._placed = False
         self._resolution = self.settings["resolution"]
         self._mode = self.settings["mode"]
@@ -1228,16 +1230,37 @@ class ControlWindow(Gtk.ApplicationWindow):
             height = self.stage.get_allocated_height()
             if width < 80 or height < 80:
                 return
+            style = self._style()
+            todos = tuple(
+                (item.get("text"), bool(item.get("done")), item.get("color"))
+                for item in style.get("todos") or []
+            )
+            style_key = (
+                datetime.now().strftime("%Y%m%d%H%M"),
+                style.get("face"),
+                bool(style.get("hour12")),
+                todos,
+            )
+            size = self._preview_size
+            size_changed = (
+                size is None
+                or abs(width - size[0]) > 8
+                or abs(height - size[1]) > 8
+            )
+            if not size_changed and style_key == self._preview_style:
+                return
             frame = self.clock.render_clock(
                 width,
                 height,
                 datetime.now(),
                 time.monotonic(),
-                self._style(),
+                style,
             )
             pixbuf, hold = self.clock.pil_to_pixbuf(frame)
             self.preview.set_from_pixbuf(pixbuf)
             self._hold = (pixbuf, hold)
+            self._preview_style = style_key
+            self._preview_size = (width, height)
         except Exception:
             return
 
@@ -1245,7 +1268,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._pulse_n += 1
         self.session.tick()
         self._paint()
-        if self.get_visible() and self._pulse_n % 2 == 0:
+        if self.get_visible():
             self._draw_preview()
         if self._pulse_n == 1 or self._pulse_n % 12 == 0:
             self.session.poll_brightness()
