@@ -6,6 +6,8 @@ from pathlib import Path
 DIR = Path.home() / ".config" / "phone-screen"
 PATH = DIR / "settings.json"
 
+FACES = ("orbit", "stack", "hands", "sweep")
+
 DEFAULTS = {
     "resolution": "2400x1080",
     "port": 5900,
@@ -16,6 +18,7 @@ DEFAULTS = {
     "stay_awake": True,
     "autostart": False,
     "hour12": False,
+    "face": "orbit",
     "show_ring": True,
     "show_date": True,
     "show_day": True,
@@ -44,6 +47,7 @@ def load():
     except (TypeError, ValueError):
         data["idle_secs"] = DEFAULTS["idle_secs"]
     data["mode"] = "sleep" if data.get("mode") == "sleep" else "dim"
+    data["face"] = data.get("face") if data.get("face") in FACES else "orbit"
     for key in ("clock", "stay_awake", "autostart", "hour12", "show_ring", "show_date", "show_day"):
         data[key] = bool(data.get(key))
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
@@ -82,6 +86,7 @@ def load_from(raw):
     except (TypeError, ValueError):
         data["idle_secs"] = DEFAULTS["idle_secs"]
     data["mode"] = "sleep" if data.get("mode") == "sleep" else "dim"
+    data["face"] = data.get("face") if data.get("face") in FACES else "orbit"
     for key in ("clock", "stay_awake", "autostart", "hour12", "show_ring", "show_date", "show_day"):
         data[key] = bool(data.get(key))
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
@@ -99,10 +104,8 @@ def clock_style():
     if _style_cache is None or mtime != _style_mtime:
         data = load()
         _style_cache = {
+            "face": data["face"],
             "hour12": data["hour12"],
-            "show_ring": data["show_ring"],
-            "show_date": data["show_date"],
-            "show_day": data["show_day"],
         }
         _style_mtime = mtime
     return _style_cache

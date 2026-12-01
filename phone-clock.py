@@ -78,16 +78,108 @@ if (screen) {
             w.noBorder = true;
             w.keepAbove = true;
             w.minimized = false;
+            w.fullScreen = true;
+            try { w.onAllDesktops = true; } catch (e) {}
             try { w.skipTaskbar = true; } catch (e) {}
             try { w.skipPager = true; } catch (e) {}
             try { w.skipSwitcher = true; } catch (e) {}
+            try { workspace.raiseWindow(w); } catch (e) {}
             var g = w.frameGeometry;
             print("CLOCKPIN " + screen.name + " " + g.x + "," + g.y + " " + g.width + "x" + g.height
-                + " taskbar=" + w.skipTaskbar + " switcher=" + w.skipSwitcher);
+                + " all=" + w.onAllDesktops + " switcher=" + w.skipSwitcher);
         }
     }
 }
 """
+
+
+STAY_JS = r"""
+function phoneScreen() {
+    var outs = workspace.screens;
+    var fallback = null;
+    for (var s = 0; s < outs.length; s++) {
+        var name = outs[s].name || "";
+        var g = outs[s].geometry;
+        if (name.indexOf("phone") !== -1) {
+            return outs[s];
+        }
+        if (g.x !== 0 || g.y !== 0) {
+            fallback = outs[s];
+        }
+    }
+    return fallback;
+}
+
+function holdClock() {
+    var wins = workspace.windowList();
+    for (var i = 0; i < wins.length; i++) {
+        var w = wins[i];
+        if (w.caption !== "phone-clock") {
+            continue;
+        }
+        w.noBorder = true;
+        w.keepAbove = true;
+        w.minimized = false;
+        w.fullScreen = true;
+        try { w.onAllDesktops = true; } catch (e) {}
+        try { w.skipTaskbar = true; } catch (e) {}
+        try { w.skipPager = true; } catch (e) {}
+        try { w.skipSwitcher = true; } catch (e) {}
+        try { workspace.raiseWindow(w); } catch (e) {}
+        var g = w.frameGeometry;
+        var screen = phoneScreen();
+        print("CLOCKHOLD " + (screen ? screen.name : "?") + " " + g.x + "," + g.y
+            + " all=" + w.onAllDesktops + " desk=" + (workspace.currentDesktop ? workspace.currentDesktop.name : "?"));
+    }
+}
+
+holdClock();
+try { workspace.currentDesktopChanged.connect(holdClock); } catch (e) { print("CLOCKHOLD connect " + e); }
+try { workspace.windowAdded.connect(holdClock); } catch (e) {}
+"""
+
+STAY_PATH = "/tmp/phone-clock-stay.js"
+
+
+def _kwin(*args):
+    return subprocess.call(
+        ["qdbus6", "org.kde.KWin", *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def load_stay_script():
+    """Keep the clock above every virtual desktop until this process exits."""
+    with open(STAY_PATH, "w", encoding="utf-8") as handle:
+        handle.write(STAY_JS)
+    _kwin("/Scripting", "org.kde.kwin.Scripting.unloadScript", "phoneclockstay")
+    try:
+        ident = subprocess.check_output(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting.loadScript",
+                STAY_PATH,
+                "phoneclockstay",
+            ],
+            text=True,
+        ).strip()
+        subprocess.check_call(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                f"/Scripting/Script{ident}",
+                "org.kde.kwin.Script.run",
+            ]
+        )
+    except subprocess.CalledProcessError as exc:
+        print(f"could not hold clock across desktops: {exc}", file=sys.stderr)
+
+
+def unload_stay_script():
+    _kwin("/Scripting", "org.kde.kwin.Scripting.unloadScript", "phoneclockstay")
 
 
 def pin_to_phone():
@@ -210,13 +302,270 @@ def drift(t, span):
     return max(0.0, min(1.0, u)) * span
 
 
+def place(t, width, height, group_w, group_h, pad):
+    return (
+        pad + drift(t, max(width - group_w - pad * 2, 0)),
+        pad + drift(t * 0.73 + 18.0, max(height - group_h - pad * 2, 0)),
+    )
+
+
+def caption_text(now, hour12):
+    text = f"{now.strftime('%A').upper()}  ·  {now.day} {now.strftime('%B').upper()}"
+    if hour12:
+        text += f"  ·  {now.strftime('%p')}"
+    return text
+
+
+def day_fraction(now):
+    return (now.hour * 3600 + now.minute * 60 + now.second + now.microsecond / 1e6) / 86400
+
+
+def composite_glow(image, cx, cy, diameter):
+    sprite = glow_sprite(diameter)
+    image.alpha_composite(
+        sprite,
+        (int(cx - sprite.width / 2), int(cy - sprite.height / 2)),
+    )
+
+
+def rounded_hand(draw, cx, cy, length, back, angle, width, fill):
+    dx = math.cos(angle)
+    dy = math.sin(angle)
+    x0, y0 = cx - dx * back, cy - dy * back
+    x1, y1 = cx + dx * length, cy + dy * length
+    draw.line((x0, y0, x1, y1), fill=fill, width=width)
+    radius = width / 2
+    draw.ellipse((x0 - radius, y0 - radius, x0 + radius, y0 + radius), fill=fill)
+    draw.ellipse((x1 - radius, y1 - radius, x1 + radius, y1 + radius), fill=fill)
+
+
+def render_stack(width, height, now, t, hour12):
+    """Hours over a much larger minute, with the second climbing a rail."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+
+    hour_face = font(68 * s, 340)
+    minute_face = font(196 * s, 240)
+    date_face = font(15 * s, 480)
+    hour_cell = max(hour_face.getlength(ch) for ch in "0123456789")
+    minute_cell = max(minute_face.getlength(ch) for ch in "0123456789")
+    hour_w = hour_cell * 2
+    minute_w = minute_cell * 2
+    hour_box = hour_face.getbbox("8", anchor="ls")
+    minute_box = minute_face.getbbox("8", anchor="ls")
+    date = caption_text(now, hour12)
+    date_track = 1.5 * s
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+
+    rail_w = max(4, int(round(5 * s)))
+    rail_gap = 26 * s
+    pair_w = minute_w + rail_gap + rail_w
+    block_w = max(hour_w, pair_w, date_w)
+    gap = 4 * s
+    date_gap = 18 * s
+    group_h = (
+        (hour_box[3] - hour_box[1])
+        + gap
+        + (minute_box[3] - minute_box[1])
+        + date_gap
+        + (date_box[3] - date_box[1])
+    )
+    pad = 28 * s
+    gx, gy = place(t, width, height, block_w, group_h, pad)
+
+    hour_base = gy - hour_box[1]
+    minute_base = hour_base + hour_box[3] + gap - minute_box[1]
+    date_base = minute_base + minute_box[3] + date_gap - date_box[1]
+    mx = gx + (block_w - pair_w) / 2
+    hx = mx + (minute_w - hour_w) / 2
+    dx = mx + (minute_w - date_w) / 2 if date_w <= minute_w else gx + (block_w - date_w) / 2
+
+    mid = minute_base + (minute_box[1] + minute_box[3]) / 2
+    composite_glow(image, mx + minute_w / 2, mid, (minute_box[3] - minute_box[1]) * 1.7)
+    draw_tabular(draw, hours, hx, hour_base, hour_face, MUTED, anchor="ls")
+    draw_tabular(draw, minutes, mx, minute_base, minute_face, INK, anchor="ls")
+
+    rail_x = mx + minute_w + rail_gap
+    top = minute_base + minute_box[1] + 6 * s
+    bottom = minute_base + minute_box[3] - 4 * s
+    draw.line((rail_x, top, rail_x, bottom), fill=TRACK, width=rail_w)
+    fill_y = bottom - (bottom - top) * sec_frac
+    if bottom - fill_y > 2:
+        draw.line((rail_x, fill_y, rail_x, bottom), fill=INK, width=rail_w)
+    bead = rail_w * 1.15
+    draw.ellipse(
+        (rail_x - bead, fill_y - bead, rail_x + bead, fill_y + bead),
+        fill=INK,
+    )
+    draw_tracked(draw, date, dx, date_base, date_face, MUTED, date_track, anchor="ls")
+    return image
+
+
+def render_hands(width, height, now, t, hour12):
+    """An analog dial. The hands are the time; the type underneath is only a caption."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    date_face = font(16 * s, 460)
+    date = caption_text(now, hour12)
+    digital = now.strftime("%I:%M" if hour12 else "%H:%M")
+    line = f"{digital}   ·   {date}"
+    track = 1.3 * s
+    line_w = text_width(line, date_face, track)
+    line_box = date_face.getbbox("H", anchor="ls")
+    diameter = min(height * 0.62, width * 0.42)
+    r = diameter / 2
+    gap = 22 * s
+    group_w = max(diameter, line_w)
+    group_h = diameter + gap + (line_box[3] - line_box[1])
+    pad = 24 * s
+    gx, gy = place(t, width, height, group_w, group_h, pad)
+    cx = gx + (group_w - diameter) / 2 + r
+    cy = gy + r
+
+    composite_glow(image, cx, cy, diameter * 1.25)
+    for i in range(12):
+        ang = math.radians(-90 + i * 30)
+        outer = r - 6 * s
+        length = 18 * s if i % 3 == 0 else 10 * s
+        inner = outer - length
+        draw.line(
+            (
+                cx + math.cos(ang) * inner,
+                cy + math.sin(ang) * inner,
+                cx + math.cos(ang) * outer,
+                cy + math.sin(ang) * outer,
+            ),
+            fill=INK if i % 3 == 0 else TICK,
+            width=max(2, int(round(2.6 * s if i % 3 == 0 else 2 * s))),
+        )
+
+    sec = now.second + now.microsecond / 1e6
+    minute = now.minute + sec / 60.0
+    hour = (now.hour % 12) + minute / 60.0
+    rounded_hand(
+        draw, cx, cy, r * 0.50, r * 0.07,
+        math.radians(-90 + hour / 12 * 360),
+        max(5, int(round(7 * s))), INK,
+    )
+    rounded_hand(
+        draw, cx, cy, r * 0.74, r * 0.09,
+        math.radians(-90 + minute / 60 * 360),
+        max(3, int(round(3.6 * s))), INK,
+    )
+    sang = math.radians(-90 + sec / 60 * 360)
+    rounded_hand(
+        draw, cx, cy, r * 0.78, r * 0.18,
+        sang, max(2, int(round(2 * s))), INK,
+    )
+    tip = r * 0.78
+    tx = cx + math.cos(sang) * tip
+    ty = cy + math.sin(sang) * tip
+    dot = 4.2 * s
+    draw.ellipse((tx - dot, ty - dot, tx + dot, ty + dot), fill=INK)
+    cap = 5.5 * s
+    draw.ellipse((cx - cap, cy - cap, cx + cap, cy + cap), fill=INK)
+
+    line_x = gx + (group_w - line_w) / 2
+    line_y = gy + diameter + gap - line_box[1]
+    draw_tracked(draw, line, line_x, line_y, date_face, MUTED, track, anchor="ls")
+    return image
+
+
+def render_sweep(width, height, now, t, hour12):
+    """One wide line of type, with the second drawn as a bar along the bottom."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    seconds = now.strftime("%S")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+
+    pad_x = max(36 * s, width * 0.06)
+    target = (width - pad_x * 2) * 0.96
+    probe = font(120, 240)
+    cell = max(probe.getlength(ch) for ch in "0123456789")
+    colon_w = probe.getlength(":")
+    colon_gap = 8
+    sample = cell * 4 + colon_w + colon_gap * 2
+    size = min(120 * target / sample, height * 0.42)
+    time_face = font(size, 240)
+    cell = max(time_face.getlength(ch) for ch in "0123456789")
+    colon_w = time_face.getlength(":")
+    colon_gap = size * 0.06
+    time_w = cell * 4 + colon_w + colon_gap * 2
+    time_box = time_face.getbbox("8", anchor="ls")
+
+    date_face = font(max(13, 15 * s), 480)
+    meta_face = font(max(12, 13 * s), 560)
+    date = caption_text(now, hour12)
+    date_track = 1.4 * s
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+    sec_w = text_width(seconds, meta_face, 1.2 * s)
+
+    bar_y = height - 26 * s
+    block_top_room = 20 * s
+    block_h = (date_box[3] - date_box[1]) + 14 * s + (time_box[3] - time_box[1])
+    free = max(bar_y - 18 * s - block_h - block_top_room, 0)
+    gy = block_top_room + drift(t * 0.6, free)
+    text_x = (width - time_w) / 2
+    date_base = gy - date_box[1]
+    time_y = date_base + date_box[3] + 14 * s - time_box[1]
+
+    digit_mid = (time_box[1] + time_box[3]) / 2
+    composite_glow(image, width / 2, time_y + digit_mid, time_box[3] - time_box[1])
+    draw_tracked(draw, date, text_x, date_base, date_face, MUTED, date_track, anchor="ls")
+    draw_tracked(
+        draw,
+        seconds,
+        text_x + time_w - sec_w,
+        date_base + (date_box[3] - date_box[1]) / 2,
+        meta_face,
+        QUIET,
+        1.2 * s,
+        anchor="lm",
+    )
+
+    colon_box = time_face.getbbox(":", anchor="ls")
+    colon_shift = digit_mid - (colon_box[1] + colon_box[3]) / 2
+    draw_tabular(draw, hours, text_x, time_y, time_face, INK, anchor="ls")
+    colon_x = text_x + cell * 2 + colon_gap
+    draw.text((colon_x, time_y + colon_shift), ":", font=time_face, fill=INK, anchor="ls")
+    draw_tabular(draw, minutes, colon_x + colon_w + colon_gap, time_y, time_face, INK, anchor="ls")
+
+    x0 = pad_x
+    x1 = width - pad_x
+    stroke = max(2, int(round(3 * s)))
+    draw.line((x0, bar_y, x1, bar_y), fill=TRACK, width=stroke)
+    tip = x0 + (x1 - x0) * sec_frac
+    if tip - x0 > 1.5 * s:
+        draw.line((x0, bar_y, tip, bar_y), fill=INK, width=stroke)
+    bead = 5 * s
+    draw.ellipse((tip - bead, bar_y - bead, tip + bead, bar_y + bead), fill=INK)
+    return image
+
+
 def render_clock(width, height, now, t, style=None):
     if style is None:
         style = clock_style()
-    show_ring = bool(style.get("show_ring", True))
-    show_date = bool(style.get("show_date", True))
-    show_day = bool(style.get("show_day", True))
+    face = style.get("face") or "orbit"
     hour12 = bool(style.get("hour12", False))
+    if face == "stack":
+        return render_stack(width, height, now, t, hour12)
+    if face == "hands":
+        return render_hands(width, height, now, t, hour12)
+    if face == "sweep":
+        return render_sweep(width, height, now, t, hour12)
+    show_ring = True
+    show_date = True
+    show_day = True
 
     s = height / 540.0
     image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
@@ -429,13 +778,23 @@ class Clock(Gtk.Window):
         self.view.set_size_request(geo.width, geo.height)
         self.add(self.view)
         self.connect("realize", self._on_realize)
-        self.connect("destroy", Gtk.main_quit)
+        self.connect("destroy", self._on_destroy)
+
+    def _on_destroy(self, _widget):
+        unload_stay_script()
+        Gtk.main_quit()
+
+    def _pin(self):
+        load_stay_script()
+        pin_to_phone()
+        return False
 
     def _on_realize(self, _widget):
+        self.stick()
         self.resize(self._geo.width, self._geo.height)
         self.fullscreen_on_monitor(Gdk.Screen.get_default(), self._monitor_index)
-        GLib.idle_add(pin_to_phone)
-        GLib.timeout_add(400, pin_to_phone)
+        GLib.timeout_add(50, self._pin)
+        GLib.timeout_add(400, self._pin)
         GLib.timeout_add(FRAME_MS, self._tick)
 
     def _tick(self):

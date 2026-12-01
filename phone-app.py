@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 
 import session as engine
 from session import Session
-from settings import load, save
+from settings import FACES, load, save
 
 ROOT = Path(__file__).resolve().parent
 ICON = ROOT / "phone-screen.png"
@@ -26,6 +26,7 @@ AUTOSTART_DESKTOP = Path.home() / ".config" / "autostart" / "phone-screen.deskto
 
 RESOLUTIONS = ("2400x1080", "1600x720", "1200x540")
 IDLE_CHOICES = ((30, "30s"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m"))
+FACE_CHOICES = (("Orbit", "orbit"), ("Stack", "stack"), ("Hands", "hands"), ("Sweep", "sweep"))
 
 CSS = b"""
 window {
@@ -360,6 +361,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._resolution = self.settings["resolution"]
         self._mode = self.settings["mode"]
         self._idle_secs = nearest_idle(self.settings["idle_secs"])
+        self._face = self.settings["face"] if self.settings["face"] in FACES else "orbit"
 
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         page.set_margin_start(22)
@@ -540,12 +542,15 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_footer(self):
         footer = Gtk.Box(spacing=8)
         footer.pack_start(kicker("CLOCK"), False, False, 0)
+        face_row, self._face_chips, _choose_face = choice_row(
+            FACE_CHOICES,
+            self._face,
+            self._pick_face,
+        )
+        footer.pack_start(face_row, False, False, 0)
         self.show_clock = self._toggle("On idle", self.settings["clock"])
-        self.show_ring = self._toggle("Ring", self.settings["show_ring"])
-        self.show_date = self._toggle("Date", self.settings["show_date"])
-        self.show_day = self._toggle("Day", self.settings["show_day"])
         self.hour12 = self._toggle("12-hour", self.settings["hour12"])
-        for chip in (self.show_clock, self.show_ring, self.show_date, self.show_day, self.hour12):
+        for chip in (self.show_clock, self.hour12):
             footer.pack_start(chip, False, False, 0)
 
         gap = Gtk.Box()
@@ -675,6 +680,10 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._mode = value
         self.persist()
 
+    def _pick_face(self, value):
+        self._face = value if value in FACES else "orbit"
+        self.persist()
+
     def _pick_idle(self, value):
         self._idle_secs = int(value)
         if not self._loading:
@@ -692,18 +701,14 @@ class ControlWindow(Gtk.ApplicationWindow):
             "stay_awake": self.stay.get_active(),
             "autostart": self.autostart.get_active(),
             "hour12": self.hour12.get_active(),
-            "show_ring": self.show_ring.get_active(),
-            "show_date": self.show_date.get_active(),
-            "show_day": self.show_day.get_active(),
+            "face": self._face,
         }
 
     def _style(self):
         data = self._collect()
         return {
+            "face": data["face"],
             "hour12": data["hour12"],
-            "show_ring": data["show_ring"],
-            "show_date": data["show_date"],
-            "show_day": data["show_day"],
         }
 
     def persist(self):

@@ -52,6 +52,8 @@ class Session:
         self._force_idle = False
         self._dimmed_to = None
         self._polling = False
+        self._ensuring = False
+        self._ensure_after = 0.0
 
     def configure(self, settings):
         self.settings = dict(settings)
@@ -98,6 +100,7 @@ class Session:
         threading.Thread(target=self._finish_stop, daemon=True).start()
 
     def tick(self):
+        self._ensure_async()
         if not (self.running and self.watch_ok and not self.pointer_on and not self.idle):
             return
         wait = max(15, int(self.settings.get("idle_secs") or 120))
@@ -227,17 +230,24 @@ class Session:
         code, mode = self._adb("shell", "settings", "get", "system", "screen_brightness_mode", timeout=5)
         if code == 0 and mode.strip().lstrip("-").isdigit():
             self.saved_mode = mode.strip()
-        current = self._bright_value()
-        if current is not None and current > 30 and (not self.saved_bright or current >= self.saved_bright):
-            self.saved_bright = current
-            self._write_bright(current)
-        elif BRIGHT_FILE.is_file():
+        stored = None
+        if BRIGHT_FILE.is_file():
             try:
                 stored = int(BRIGHT_FILE.read_text().strip())
             except ValueError:
                 stored = None
-            if stored and stored > 30:
-                self.saved_bright = stored
+        if stored and stored > 30 and (not self.saved_bright or stored > self.saved_bright):
+            self.saved_bright = stored
+        current = self._bright_value()
+        # A dimmed panel must not replace the brightness we restore to.
+        if (
+            self._dimmed_to is None
+            and current is not None
+            and current > 30
+            and (not self.saved_bright or current > self.saved_bright)
+        ):
+            self.saved_bright = current
+            self._write_bright(current)
         if not self.saved_bright:
             self.saved_bright = 4000
             self._write_bright(4000)
@@ -410,16 +420,70 @@ class Session:
                 continue
             self._on_pointer(on)
 
+    def _journal_alive(self):
+        proc = self._journal
+        return proc is not None and proc.poll() is None
+
+    def _clock_alive(self):
+        proc = self._clock
+        if proc is not None and proc.poll() is None:
+            return True
+        code, _out = _run(["pgrep", "-f", str(CLOCK_PY)], timeout=3)
+        return code == 0
+
+    def _ensure_async(self):
+        """Keep the pointer watch alive for a display this app did not launch."""
+        if self._ensuring or time.monotonic() < self._ensure_after:
+            return
+        if self._state in ("starting", "stopping"):
+            return
+        if not _krfb_alive():
+            return
+        if self.running and self.watch_ok and self._journal_alive():
+            return
+        self._ensuring = True
+        threading.Thread(target=self._ensure_work, daemon=True).start()
+
+    def _ensure_work(self):
+        try:
+            if self._state in ("starting", "stopping") or not _krfb_alive():
+                return
+            if not self.watch_ok:
+                self.watch_ok = self._load_watch()
+            if not self._journal_alive():
+                self._start_journal()
+            if not self.watch_ok or not self._journal_alive():
+                self._ensure_after = time.monotonic() + 5
+                return
+            if self.running:
+                return
+            dimmed = self.idle or self._clock_alive()
+            self._capture_brightness()
+            if dimmed and self._dimmed_to is None:
+                self._dimmed_to = self._bright_value()
+            self.running = True
+            self.idle = dimmed
+            if not dimmed:
+                self.pointer_on = False
+                self.left_at = time.monotonic()
+            self._state = "running"
+            self._detail = "Pointer watch is on. Move onto the phone to wake it."
+            self._push()
+        finally:
+            self._ensuring = False
+
     def _on_pointer(self, on):
         if not self.running:
             return
         if on and not self.pointer_on:
             self.pointer_on = True
+            self._detail = "Pointer is on the phone"
             self._push()
             threading.Thread(target=self._maybe_wake, daemon=True).start()
         elif not on and self.pointer_on:
             self.pointer_on = False
             self.left_at = time.monotonic()
+            self._detail = "Pointer left the phone"
             self._push()
 
     def _maybe_wake(self):
