@@ -1,0 +1,19 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local tools and editors
+.code-review-graph/
+.idea/
+.vscode/
+*.swp
+*~
+
+# Logs and secrets
+*.log
+.env
+.env.*
