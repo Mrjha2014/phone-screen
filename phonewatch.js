@@ -36,16 +36,30 @@ function publish(onPhone) {
   print(onPhone ? "PHONEWATCH_ON" : "PHONEWATCH_OFF");
 }
 
-workspace.cursorPosChanged.connect(function (pos) {
-  publish(pointerOnPhone(pos));
-});
+function beat() {
+  try {
+    var onPhone = pointerOnPhone(workspace.cursorPos);
+    print(onPhone ? "PHONEWATCH_STATE on" : "PHONEWATCH_STATE off");
+    publish(onPhone);
+  } catch (err) {
+    print("PHONEWATCH_ERR " + err);
+  }
+}
+
+try {
+  workspace.cursorPosChanged.connect(function () {
+    try {
+      publish(pointerOnPhone(workspace.cursorPos));
+    } catch (err) {
+      print("PHONEWATCH_ERR " + err);
+    }
+  });
+} catch (err) {
+  print("PHONEWATCH_ERR signal " + err);
+}
 
 var timer = new QTimer();
 timer.interval = 1000;
-timer.timeout.connect(function () {
-  var onPhone = pointerOnPhone(workspace.cursorPos);
-  print(onPhone ? "PHONEWATCH_STATE on" : "PHONEWATCH_STATE off");
-  publish(onPhone);
-});
+timer.timeout.connect(beat);
 timer.start();
-publish(pointerOnPhone(workspace.cursorPos));
+beat();

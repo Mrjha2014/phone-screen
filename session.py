@@ -193,6 +193,10 @@ class Session:
         self._ensure_after = 0.0
         self._auto_checking = False
         self._auto_after = 0.0
+        self._watch_seen = 0.0
+        self._watch_reloading = False
+        self._watch_lock = threading.Lock()
+        self._waking = False
         self._device_was_present = False
         self._device_misses = 0
         self._suppress_auto = False
@@ -268,6 +272,7 @@ class Session:
     def tick(self):
         self._auto_async()
         self._ensure_async()
+        self._revive_watch()
         if not (self.running and self.watch_ok and not self.pointer_on and not self.idle):
             return
         wait = max(15, int(self.settings.get("idle_secs") or 120))
@@ -323,6 +328,7 @@ class Session:
         try:
             self._state = "starting"
             self._detail = "Waiting for USB debugging."
+            self._stop_clock()
             self._push()
             while self._alive(gen):
                 if self._device_status() == "device":
@@ -573,7 +579,25 @@ class Session:
         _run(["pkill", "-f", "krfb-virtualmonitor"], timeout=3)
 
     def _load_watch(self):
+        with self._watch_lock:
+            return self._load_watch_locked()
+
+    def _load_watch_locked(self):
         self._unload_watch()
+        for _ in range(10):
+            code, out = _run(
+                [
+                    "qdbus6",
+                    "org.kde.KWin",
+                    "/Scripting",
+                    "org.kde.kwin.Scripting.isScriptLoaded",
+                    "phonewatch",
+                ],
+                timeout=4,
+            )
+            if code != 0 or out.strip().lower() != "true":
+                break
+            time.sleep(0.2)
         code, ident = _run(
             [
                 "qdbus6",
@@ -669,10 +693,30 @@ class Session:
         for line in stream:
             if "PHONEWATCH" not in line:
                 continue
+            self._watch_seen = time.monotonic()
             on = _pointer_line(line)
             if on is None:
                 continue
             self._on_pointer(on)
+
+    def _revive_watch(self):
+        if not self.running or self._state in ("starting", "stopping") or self._watch_reloading:
+            return
+        if self._watch_seen and time.monotonic() - self._watch_seen < 5:
+            return
+        if not self._watch_seen and time.monotonic() - self.left_at < 5:
+            return
+        self._watch_reloading = True
+        threading.Thread(target=self._revive_watch_work, daemon=True).start()
+
+    def _revive_watch_work(self):
+        try:
+            self.watch_ok = self._load_watch()
+            if not self._journal_alive():
+                self._start_journal()
+        finally:
+            self._watch_seen = time.monotonic()
+            self._watch_reloading = False
 
     def _journal_alive(self):
         proc = self._journal
@@ -729,16 +773,25 @@ class Session:
     def _on_pointer(self, on):
         if not self.running:
             return
-        if on and not self.pointer_on:
+        if on:
             self.pointer_on = True
-            self._detail = "Pointer is on the phone"
-            self._push()
-            threading.Thread(target=self._maybe_wake, daemon=True).start()
-        elif not on and self.pointer_on:
+            if (self.idle or self._clock is not None) and not self._waking:
+                self._waking = True
+                self._detail = "Pointer is on the phone"
+                self._push()
+                threading.Thread(target=self._wake_guard, daemon=True).start()
+            return
+        if self.pointer_on:
             self.pointer_on = False
             self.left_at = time.monotonic()
             self._detail = "Pointer left the phone"
             self._push()
+
+    def _wake_guard(self):
+        try:
+            self._maybe_wake()
+        finally:
+            self._waking = False
 
     def _maybe_wake(self):
         current = self._bright_value()
@@ -746,7 +799,7 @@ class Session:
             self._last_bright = current
         target = self.saved_bright
         stuck = current is not None and current <= 30 and (not target or target > 30)
-        if self.idle or stuck:
+        if self.idle or stuck or self._clock is not None or self._clock_alive():
             self._wake_work()
         else:
             self._push()
@@ -771,6 +824,11 @@ class Session:
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(dim))
         self._last_bright = dim
+        if self.pointer_on:
+            self.idle = False
+            self._stop_clock()
+            self._push()
+            return
         if self.settings.get("clock", True) and (self.running or _krfb_alive()):
             self._start_clock()
             self._detail = "Idle. The clock is on the phone."
