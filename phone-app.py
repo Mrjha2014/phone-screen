@@ -580,7 +580,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.session.set_dnd(value)
 
     def _on_phone_lock(self, switch, *_args):
-        if self._loading:
+        if self._loading or self._phone_guard:
             return
         self.persist()
         self.session.set_phone_lock(switch.get_active())
@@ -1216,6 +1216,11 @@ class ControlWindow(Gtk.ApplicationWindow):
                 for chip in self._limit_chips:
                     chip.mark(chip.value == limit)
                 self._phone_guard = False
+        if payload.get("phone_lock") and not self.phone_lock.get_active():
+            self._phone_guard = True
+            self.phone_lock.set_active(True)
+            self._phone_guard = False
+            self.persist()
 
     def _draw_preview(self):
         try:
