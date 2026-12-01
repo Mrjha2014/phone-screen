@@ -452,7 +452,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         shell.set_margin_top(12)
         shell.set_margin_bottom(12)
         shell.pack_start(self._build_header(), False, False, 0)
-        shell.pack_start(self._build_nav(), False, False, 0)
 
         self.stack = Gtk.Stack()
         self.stack.set_hexpand(True)
@@ -480,27 +479,26 @@ class ControlWindow(Gtk.ApplicationWindow):
         GLib.timeout_add(200, self._shown)
 
     def _build_header(self):
-        header = Gtk.Box(spacing=16)
-        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        titles.set_hexpand(True)
-        title = Gtk.Label(label="Phone", xalign=0)
-        title.get_style_context().add_class("display")
-        titles.pack_start(title, False, False, 0)
+        header = Gtk.Box(spacing=8)
+        nav = self._build_nav()
+        nav.set_valign(Gtk.Align.CENTER)
+        header.pack_start(nav, False, False, 0)
 
-        status = Gtk.Box(spacing=8)
-        self.dot = Gtk.Label(label="●", xalign=0)
-        self.dot.get_style_context().add_class("dot")
-        self.dot.get_style_context().add_class("off")
-        self.state_label = Gtk.Label(label="Off", xalign=0)
-        self.state_label.get_style_context().add_class("status")
-        status.pack_start(self.dot, False, False, 0)
-        status.pack_start(self.state_label, False, False, 0)
-        titles.pack_start(status, False, False, 0)
-        header.pack_start(titles, True, True, 0)
+        gap = Gtk.Box()
+        gap.set_hexpand(True)
+        header.pack_start(gap, True, True, 0)
 
-        self.primary = Gtk.Button(label="Start")
+        self.primary = Gtk.Button()
         self.primary.get_style_context().add_class("primary")
         self.primary.set_valign(Gtk.Align.CENTER)
+        inside = Gtk.Box(spacing=6)
+        self.action_icon = Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.MENU)
+        self.state_label = Gtk.Label(label="Start", xalign=0)
+        self.state_label.get_style_context().add_class("status")
+        self.state_label.set_valign(Gtk.Align.CENTER)
+        inside.pack_start(self.action_icon, False, False, 0)
+        inside.pack_start(self.state_label, False, False, 0)
+        self.primary.add(inside)
         self.primary.connect("clicked", self._on_primary)
         header.pack_start(self.primary, False, False, 0)
         return header
@@ -1194,10 +1192,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         return False
 
     def _set_dot(self, kind):
-        context = self.dot.get_style_context()
-        for name in ("live", "bad", "off"):
-            context.remove_class(name)
-        context.add_class(kind)
         state_context = self.state_label.get_style_context()
         for name in ("live", "bad"):
             state_context.remove_class(name)
@@ -1212,16 +1206,22 @@ class ControlWindow(Gtk.ApplicationWindow):
         state = payload["state"]
         if state == "stopped":
             self._external = engine._krfb_alive()
-        titles = {
+        status = {
             "stopped": "On" if self._external else "Off",
             "starting": "Starting",
             "running": "On",
             "stopping": "Stopping",
             "error": "Problem",
         }
-        self.state_label.set_text(titles.get(state, state))
+        if state == "starting":
+            action = "Cancel"
+        elif state in ("running", "stopping") or (state == "stopped" and self._external):
+            action = "Stop"
+        else:
+            action = "Start"
+        self.state_label.set_text(action)
         if self.tray is not None:
-            self.tray.set_detail(self.state_label.get_text())
+            self.tray.set_detail(status.get(state, state))
         if state == "error":
             self._set_dot("bad")
         elif state in ("running", "starting") or self._external:
@@ -1233,14 +1233,15 @@ class ControlWindow(Gtk.ApplicationWindow):
         context.remove_class("primary")
         context.remove_class("stop")
         if state == "stopping":
-            self.primary.set_label("Stopping")
+            icon = "media-playback-stop-symbolic"
             context.add_class("stop")
         elif state in ("running", "starting") or (state == "stopped" and self._external):
-            self.primary.set_label("Cancel" if state == "starting" else "Stop")
+            icon = "media-playback-stop-symbolic"
             context.add_class("stop")
         else:
-            self.primary.set_label("Start")
+            icon = "media-playback-start-symbolic"
             context.add_class("primary")
+        self.action_icon.set_from_icon_name(icon, Gtk.IconSize.MENU)
         self.primary.set_sensitive(state != "stopping")
 
         locked = state in ("starting", "running", "stopping")

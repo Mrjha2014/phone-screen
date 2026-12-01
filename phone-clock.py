@@ -37,36 +37,50 @@ _fonts = {}
 _glows = {}
 
 
-def phone_monitor(display):
-    found = None
+def phone_monitor(display, log=False):
+    """The virtual phone output only. Never the laptop panel."""
+    unnamed = None
     for i in range(display.get_n_monitors()):
         monitor = display.get_monitor(i)
         geo = monitor.get_geometry()
         model = monitor.get_model() or ""
-        print(
-            f"monitor {i} model={model!r} {geo.x},{geo.y} {geo.width}x{geo.height}",
-            flush=True,
-        )
-        if "phone" in model.lower() or (found is None and geo.x != 0):
-            found = (i, monitor, geo)
-    return found
+        if log:
+            print(
+                f"monitor {i} model={model!r} {geo.x},{geo.y} {geo.width}x{geo.height}",
+                flush=True,
+            )
+        name = model.lower()
+        if "phone" in name or "virtual" in name:
+            return (i, monitor, geo)
+        if not name and unnamed is None:
+            unnamed = (i, monitor, geo)
+    return unnamed
 
 
 PIN_JS = r"""
 function phoneScreen() {
     var outs = workspace.screens;
-    var fallback = null;
     for (var s = 0; s < outs.length; s++) {
         var name = outs[s].name || "";
-        var g = outs[s].geometry;
         if (name.indexOf("phone") !== -1) {
             return outs[s];
         }
-        if (g.x !== 0 || g.y !== 0) {
-            fallback = outs[s];
-        }
     }
-    return fallback;
+    return null;
+}
+
+function placeClock(w, screen) {
+    w.noBorder = true;
+    w.keepAbove = true;
+    w.minimized = false;
+    w.fullScreen = false;
+    try { w.onAllDesktops = true; } catch (e) {}
+    try { w.skipTaskbar = true; } catch (e) {}
+    try { w.skipPager = true; } catch (e) {}
+    try { w.skipSwitcher = true; } catch (e) {}
+    try { w.output = screen; } catch (e) { print("CLOCK output " + e); }
+    var g = screen.geometry;
+    try { w.frameGeometry = Qt.rect(g.x, g.y, g.width, g.height); } catch (e) { print("CLOCK geo " + e); }
 }
 
 var screen = phoneScreen();
@@ -75,18 +89,9 @@ if (screen) {
     for (var i = 0; i < wins.length; i++) {
         var w = wins[i];
         if (w.caption === "phone-clock") {
-            w.noBorder = true;
-            w.keepAbove = true;
-            w.minimized = false;
-            w.fullScreen = true;
-            try { w.onAllDesktops = true; } catch (e) {}
-            try { w.skipTaskbar = true; } catch (e) {}
-            try { w.skipPager = true; } catch (e) {}
-            try { w.skipSwitcher = true; } catch (e) {}
-            try { workspace.raiseWindow(w); } catch (e) {}
+            placeClock(w, screen);
             var g = w.frameGeometry;
-            print("CLOCKPIN " + screen.name + " " + g.x + "," + g.y + " " + g.width + "x" + g.height
-                + " all=" + w.onAllDesktops + " switcher=" + w.skipSwitcher);
+            print("CLOCKPIN " + screen.name + " " + g.x + "," + g.y + " " + g.width + "x" + g.height);
         }
     }
 }
@@ -96,40 +101,43 @@ if (screen) {
 STAY_JS = r"""
 function phoneScreen() {
     var outs = workspace.screens;
-    var fallback = null;
     for (var s = 0; s < outs.length; s++) {
         var name = outs[s].name || "";
-        var g = outs[s].geometry;
         if (name.indexOf("phone") !== -1) {
             return outs[s];
         }
-        if (g.x !== 0 || g.y !== 0) {
-            fallback = outs[s];
-        }
     }
-    return fallback;
+    return null;
+}
+
+function placeClock(w, screen) {
+    w.noBorder = true;
+    w.keepAbove = true;
+    w.minimized = false;
+    w.fullScreen = false;
+    try { w.onAllDesktops = true; } catch (e) {}
+    try { w.skipTaskbar = true; } catch (e) {}
+    try { w.skipPager = true; } catch (e) {}
+    try { w.skipSwitcher = true; } catch (e) {}
+    try { w.output = screen; } catch (e) { print("CLOCK output " + e); }
+    var g = screen.geometry;
+    try { w.frameGeometry = Qt.rect(g.x, g.y, g.width, g.height); } catch (e) { print("CLOCK geo " + e); }
 }
 
 function holdClock() {
+    var screen = phoneScreen();
+    if (!screen) {
+        return;
+    }
     var wins = workspace.windowList();
     for (var i = 0; i < wins.length; i++) {
         var w = wins[i];
         if (w.caption !== "phone-clock") {
             continue;
         }
-        w.noBorder = true;
-        w.keepAbove = true;
-        w.minimized = false;
-        w.fullScreen = true;
-        try { w.onAllDesktops = true; } catch (e) {}
-        try { w.skipTaskbar = true; } catch (e) {}
-        try { w.skipPager = true; } catch (e) {}
-        try { w.skipSwitcher = true; } catch (e) {}
-        try { workspace.raiseWindow(w); } catch (e) {}
+        placeClock(w, screen);
         var g = w.frameGeometry;
-        var screen = phoneScreen();
-        print("CLOCKHOLD " + (screen ? screen.name : "?") + " " + g.x + "," + g.y
-            + " all=" + w.onAllDesktops + " desk=" + (workspace.currentDesktop ? workspace.currentDesktop.name : "?"));
+        print("CLOCKHOLD " + screen.name + " " + g.x + "," + g.y);
     }
 }
 
@@ -1488,11 +1496,38 @@ class Clock(Gtk.Window):
 
     def _on_realize(self, _widget):
         self.stick()
-        self.resize(self._geo.width, self._geo.height)
-        self.fullscreen_on_monitor(Gdk.Screen.get_default(), self._monitor_index)
+        self._place_on_phone()
         GLib.timeout_add(50, self._pin)
         GLib.timeout_add(400, self._pin)
+        GLib.timeout_add(1000, self._stay_on_phone)
         GLib.timeout_add(FRAME_MS, self._tick)
+
+    def _place_on_phone(self):
+        found = phone_monitor(Gdk.Display.get_default())
+        if found is None:
+            return False
+        index, _monitor, geo = found
+        self._monitor_index = index
+        self._geo = geo
+        self.move(geo.x, geo.y)
+        self.resize(geo.width, geo.height)
+        self.fullscreen_on_monitor(Gdk.Screen.get_default(), index)
+        return True
+
+    def _stay_on_phone(self):
+        found = phone_monitor(Gdk.Display.get_default())
+        if found is None:
+            return True
+        index, _monitor, geo = found
+        self._monitor_index = index
+        self._geo = geo
+        window = self.get_window()
+        if window is None:
+            return True
+        x, y = window.get_root_origin()
+        if abs(x - geo.x) > 40 or abs(y - geo.y) > 40:
+            self._place_on_phone()
+        return True
 
     def _tick(self):
         width = self.get_allocated_width()
@@ -1512,7 +1547,7 @@ def main():
     GLib.set_prgname("phone-clock")
     Gtk.Window.set_auto_startup_notification(False)
     display = Gdk.Display.get_default()
-    found = phone_monitor(display)
+    found = phone_monitor(display, log=True)
     if found is None:
         print("Virtual phone output not found", file=sys.stderr)
         return 1
