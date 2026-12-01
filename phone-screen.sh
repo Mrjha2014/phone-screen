@@ -175,5 +175,5 @@ start_phonewatch
 WATCHER=$!
 
 echo "Connect bVNC to localhost:$PORT"
-echo "Mode: $MODE. After ${IDLE_SECS}s away, the phone shows a clock that moves every 3s. Cursor back restores the screen and brightness. Ctrl+C stops everything."
+echo "Mode: $MODE. After ${IDLE_SECS}s away, the phone shows a clock that drifts. Cursor back restores the screen and brightness. Ctrl+C stops everything."
 wait

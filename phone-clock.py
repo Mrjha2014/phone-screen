@@ -1,20 +1,38 @@
 #!/usr/bin/env python3
-"""Black phone screen with a digital clock that glides to a new spot every 3 seconds."""
+"""Ambient clock for the phone panel.
 
-import random
+One instrument on a black field: a seconds ring, large light figures,
+and how much of the day is already gone. The group drifts so the same
+pixels are never lit for long.
+"""
+
+import math
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 
 import gi
 
-gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+from PIL import Image, ImageDraw, ImageFont
 
-HOP_MS = 3000
-STEP_MS = 40
+FRAME_MS = 80
+
+INK = (242, 240, 235, 255)
+MUTED = (168, 163, 154, 255)
+QUIET = (122, 117, 109, 255)
+TRACK = (54, 53, 50, 255)
+TICK = (128, 124, 116, 255)
+
+UBUNTU = "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf"
+
+_fonts = {}
+_glows = {}
 
 
 def phone_monitor(display):
@@ -115,98 +133,268 @@ def pin_to_phone():
             pass
 
 
+def font(size, weight):
+    key = (int(round(size)), int(weight))
+    face = _fonts.get(key)
+    if face is None:
+        face = ImageFont.truetype(UBUNTU, key[0])
+        face.set_variation_by_axes([100, key[1]])
+        _fonts[key] = face
+    return face
+
+
+def glow_sprite(diameter):
+    diameter = max(8, int(diameter))
+    cached = _glows.get(diameter)
+    if cached is not None:
+        return cached
+    image = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 0))
+    pixels = image.load()
+    radius = diameter / 2
+    for y in range(diameter):
+        dy = y + 0.5 - radius
+        for x in range(diameter):
+            d = math.hypot(x + 0.5 - radius, dy) / radius
+            if d >= 1:
+                continue
+            fade = (1 - d) ** 2.6
+            pixels[x, y] = (245, 214, 184, int(42 * fade))
+    _glows[diameter] = image
+    return image
+
+
+def text_width(text, face, tracking=0):
+    if not text:
+        return 0
+    width = sum(face.getlength(ch) for ch in text)
+    if tracking:
+        width += tracking * (len(text) - 1)
+    return width
+
+
+def draw_tracked(draw, text, x, y, face, fill, tracking=0, anchor="lt"):
+    for ch in text:
+        draw.text((x, y), ch, font=face, fill=fill, anchor=anchor)
+        x += face.getlength(ch) + tracking
+    return x
+
+
+def draw_tabular(draw, text, x, y, face, fill, anchor="lt"):
+    cell = max(face.getlength(ch) for ch in "0123456789")
+    cursor = x
+    for ch in text:
+        advance = face.getlength(ch)
+        draw.text((cursor + (cell - advance) / 2, y), ch, font=face, fill=fill, anchor=anchor)
+        cursor += cell
+    return cell * len(text)
+
+
+def drift(t, span):
+    """Slow path across the free space. It lingers, then glides."""
+    if span <= 0:
+        return 0.0
+    u = 0.5 + 0.34 * math.sin(t * 0.085) + 0.16 * math.sin(t * 0.027 + 0.7)
+    return max(0.0, min(1.0, u)) * span
+
+
+def render_clock(width, height, now, t):
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+
+    ring = 292 * s
+    gap = 46 * s
+    pad = 20 * s
+    time_face = font(132 * s, 250)
+    second_face = font(50 * s, 250)
+    date_face = font(16 * s, 460)
+    meta_face = font(12 * s, 580)
+    date_track = 1.5 * s
+    meta_track = 1.4 * s
+
+    hours = now.strftime("%H")
+    minutes = now.strftime("%M")
+    seconds = now.strftime("%S")
+    date = f"{now.strftime('%A').upper()}  ·  {now.day} {now.strftime('%B').upper()}"
+
+    cell = max(time_face.getlength(ch) for ch in "0123456789")
+    colon_w = time_face.getlength(":")
+    colon_gap = 7 * s
+    colon_slot = colon_w + colon_gap * 2
+    time_w = cell * 4 + colon_slot
+    time_box = time_face.getbbox("8", anchor="ls")
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+    meta_box = meta_face.getbbox("DAY%", anchor="ls")
+    meta_h = meta_box[3] - meta_box[1]
+
+    day_frac = (
+        now.hour * 3600 + now.minute * 60 + now.second + now.microsecond / 1e6
+    ) / 86400
+    pct = f"{round(day_frac * 100)}%"
+    day_w = text_width("DAY", meta_face, meta_track)
+    pct_w = text_width(pct, meta_face, meta_track)
+
+    block_w = max(time_w, date_w, day_w + pct_w + 96 * s)
+    # Time sits on the ring's center. Date and the day bar hang just beneath it.
+    time_baseline = -(time_box[1] + time_box[3]) / 2 - 8 * s
+    date_baseline = time_baseline + time_box[3] + 12 * s - date_box[1]
+    row_y = date_baseline + date_box[3] + 16 * s + meta_h / 2
+    top = min(-ring / 2, time_baseline + time_box[1])
+    bottom = max(ring / 2, row_y + meta_h / 2 + 4 * s)
+    group_w = ring + gap + block_w
+    group_h = bottom - top
+
+    gx = pad + drift(t, max(width - group_w - pad * 2, 0))
+    gy = pad + drift(t * 0.73 + 18.0, max(height - group_h - pad * 2, 0))
+    cx = gx + ring / 2
+    cy = gy - top
+
+    sprite = glow_sprite(ring * 2.15)
+    image.alpha_composite(
+        sprite,
+        (int(cx + ring * 0.35 - sprite.width / 2), int(cy - sprite.height / 2)),
+    )
+
+    outer = ring / 2 - 8 * s
+    arc_r = ring / 2 - 36 * s
+    for i in range(12):
+        ang = math.radians(-90 + i * 30)
+        length = 18 * s if i % 3 == 0 else 11 * s
+        inner = outer - length
+        draw.line(
+            (
+                cx + math.cos(ang) * inner,
+                cy + math.sin(ang) * inner,
+                cx + math.cos(ang) * outer,
+                cy + math.sin(ang) * outer,
+            ),
+            fill=INK if i % 3 == 0 else TICK,
+            width=max(2, int(round(2.4 * s))),
+        )
+
+    box = (cx - arc_r, cy - arc_r, cx + arc_r, cy + arc_r)
+    stroke = max(2, int(round(3.2 * s)))
+    draw.arc(box, 0, 360, fill=TRACK, width=stroke)
+
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    sweep = sec_frac * 360
+    if sweep > 0.4:
+        draw.arc(box, -90, -90 + sweep, fill=INK, width=stroke)
+
+    theta = math.radians(-90 + sweep)
+    dx = cx + math.cos(theta) * arc_r
+    dy = cy + math.sin(theta) * arc_r
+    dot = 5.0 * s
+    halo = 14 * s
+    draw.ellipse((dx - halo, dy - halo, dx + halo, dy + halo), fill=(242, 240, 235, 48))
+    draw.ellipse((dx - dot, dy - dot, dx + dot, dy + dot), fill=INK)
+
+    text_x = gx + ring + gap
+    time_y = cy + time_baseline
+    # The font colon sits on the x-height. Lift it to the middle of the figures.
+    digit_mid = (time_box[1] + time_box[3]) / 2
+    colon_box = time_face.getbbox(":", anchor="ls")
+    colon_shift = digit_mid - (colon_box[1] + colon_box[3]) / 2
+    second_y = time_y + digit_mid
+    draw.text((cx, second_y), seconds, font=second_face, fill=INK, anchor="mm")
+    draw_tabular(draw, hours, text_x, time_y, time_face, INK, anchor="ls")
+    colon_x = text_x + cell * 2 + colon_gap
+    draw.text((colon_x, time_y + colon_shift), ":", font=time_face, fill=INK, anchor="ls")
+    draw_tabular(draw, minutes, colon_x + colon_w + colon_gap, time_y, time_face, INK, anchor="ls")
+
+    date_y = cy + date_baseline
+    draw_tracked(draw, date, text_x, date_y, date_face, MUTED, date_track, anchor="ls")
+
+    row_y = cy + row_y
+    draw_tracked(draw, "DAY", text_x, row_y, meta_face, QUIET, meta_track, anchor="lm")
+    draw_tracked(
+        draw,
+        pct,
+        text_x + block_w - pct_w,
+        row_y,
+        meta_face,
+        QUIET,
+        meta_track,
+        anchor="lm",
+    )
+
+    bar_x0 = text_x + day_w + 18 * s
+    bar_x1 = text_x + block_w - pct_w - 18 * s
+    if bar_x1 - bar_x0 > 28 * s:
+        bar_w = max(2, int(round(3 * s)))
+        draw.line((bar_x0, row_y, bar_x1, row_y), fill=TRACK, width=bar_w)
+        fill_to = bar_x0 + (bar_x1 - bar_x0) * day_frac
+        if fill_to - bar_x0 > 1.5 * s:
+            draw.line((bar_x0, row_y, fill_to, row_y), fill=INK, width=bar_w)
+
+    return image
+
+
+def pil_to_pixbuf(image):
+    rgb = image.convert("RGB")
+    width, height = rgb.size
+    raw = rgb.tobytes()
+    stride = width * 3
+    if stride % 4:
+        pad = 4 - (stride % 4)
+        stride += pad
+        blank = b"\x00" * pad
+        raw = b"".join(raw[y * width * 3 : (y + 1) * width * 3] + blank for y in range(height))
+    data = GLib.Bytes.new(raw)
+    pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(
+        data,
+        GdkPixbuf.Colorspace.RGB,
+        False,
+        8,
+        width,
+        height,
+        stride,
+    )
+    return pixbuf, data
+
+
 class Clock(Gtk.Window):
-    def __init__(self, monitor_index, geo):
+    def __init__(self, monitor_index):
         super().__init__(title="phone-clock")
         self.set_decorated(False)
         self.set_keep_above(True)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
-        self.screen_w = geo.width
-        self.screen_h = geo.height
+        self.set_app_paintable(True)
+        self._monitor_index = monitor_index
+        self._origin = time.monotonic()
+        self._frame = None
+        self._hold = None
 
         css = Gtk.CssProvider()
-        css.load_from_data(
-            b"""
-            window { background-color: #000000; }
-            #time { color: #e8e8e8; font-family: "Noto Sans Mono"; font-size: 72px; }
-            #date { color: #8f8f8f; font-family: "Noto Sans"; font-size: 18px; }
-            """
-        )
+        css.load_from_data(b"window, image { background-color: #000000; }")
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(),
             css,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
 
-        self.fixed = Gtk.Fixed()
-        self.add(self.fixed)
-        block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.time = Gtk.Label(label="00:00:00")
-        self.time.set_name("time")
-        self.date = Gtk.Label(label="")
-        self.date.set_name("date")
-        block.add(self.time)
-        block.add(self.date)
-        self.block = block
-        self.fixed.put(block, 24, 24)
-
-        self.x = 24.0
-        self.y = 24.0
-        self.sx = 24.0
-        self.sy = 24.0
-        self.tx = 24.0
-        self.ty = 24.0
-        self.elapsed = HOP_MS
-        self.bw = 420
-        self.bh = 110
-
-        self.connect("realize", self._on_realize, monitor_index)
+        self.view = Gtk.Image()
+        self.add(self.view)
+        self.connect("realize", self._on_realize)
         self.connect("destroy", Gtk.main_quit)
 
-    def _on_realize(self, _widget, monitor_index):
-        self.fullscreen_on_monitor(self.get_screen(), monitor_index)
-        self.update_text()
-        self.block.show_all()
-        alloc = self.block.get_allocation()
-        if alloc.width > 1:
-            self.bw = alloc.width
-            self.bh = alloc.height
+    def _on_realize(self, _widget):
+        self.fullscreen_on_monitor(self.get_screen(), self._monitor_index)
         GLib.timeout_add(200, pin_to_phone)
-        GLib.timeout_add(STEP_MS, self.step)
+        GLib.timeout_add(FRAME_MS, self._tick)
 
-    def update_text(self):
-        now = datetime.now()
-        self.time.set_text(now.strftime("%H:%M:%S"))
-        self.date.set_text(now.strftime("%A, %d %b"))
-
-    def pick(self):
-        margin = 20
-        w = max(self.screen_w - self.bw - margin, margin)
-        h = max(self.screen_h - self.bh - margin, margin)
-        return random.randint(margin, w), random.randint(margin, h)
-
-    def step(self):
-        self.elapsed += STEP_MS
-        if self.elapsed >= HOP_MS:
-            alloc = self.block.get_allocation()
-            if alloc.width > 1:
-                self.bw = alloc.width
-                self.bh = alloc.height
-            self.sx, self.sy = self.x, self.y
-            self.tx, self.ty = self.pick()
-            if abs(self.tx - self.sx) + abs(self.ty - self.sy) < min(self.screen_w, self.screen_h) / 3:
-                self.tx, self.ty = self.pick()
-            self.elapsed = 0
-            self.update_text()
-        t = self.elapsed / HOP_MS
-        # smoothstep so it eases in and out over the 3 seconds
-        t = t * t * (3 - 2 * t)
-        self.x = self.sx + (self.tx - self.sx) * t
-        self.y = self.sy + (self.ty - self.sy) * t
-        self.fixed.move(self.block, int(self.x), int(self.y))
-        if int(self.elapsed / STEP_MS) % 25 == 0:
-            self.update_text()
+    def _tick(self):
+        width = self.get_allocated_width()
+        height = self.get_allocated_height()
+        if width < 100 or height < 100:
+            return True
+        frame = render_clock(width, height, datetime.now(), time.monotonic() - self._origin)
+        pixbuf, hold = pil_to_pixbuf(frame)
+        self._frame = frame
+        self._hold = hold
+        self.view.set_from_pixbuf(pixbuf)
         return True
 
 
@@ -218,7 +406,7 @@ def main():
         return 1
     index, _monitor, geo = found
     print(f"clock on monitor {index} {geo.x},{geo.y} {geo.width}x{geo.height}", flush=True)
-    win = Clock(index, geo)
+    win = Clock(index)
     win.show_all()
     Gtk.main()
     return 0
