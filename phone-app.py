@@ -444,6 +444,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._mode = self.settings["mode"]
         self._idle_secs = int(self.settings["idle_secs"])
         self._face = self.settings["face"]
+        self._motion = self.settings["motion"]
+        self._point_secs = int(self.settings["point_secs"])
         self._todos = [dict(item) for item in self.settings["todos"]]
 
         shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -475,6 +477,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.connect("size-allocate", self._on_window_size)
         self._tray()
         GLib.timeout_add(250, self._pulse)
+        self._schedule_minute()
         self.show_all()
         GLib.timeout_add(200, self._shown)
 
@@ -918,6 +921,31 @@ class ControlWindow(Gtk.ApplicationWindow):
             self._pick_face,
         )
         box.pack_start(faces, False, False, 0)
+        move_name = kicker("Move")
+        move_name.set_size_request(54, -1)
+        move_name.set_valign(Gtk.Align.CENTER)
+        move, self._motion_chips, _choose_motion = choice_row(
+            [(str(item["label"]), str(item["id"])) for item in self.settings["motions"]],
+            self._motion,
+            self._pick_motion,
+        )
+        move_row = Gtk.Box(spacing=6)
+        move_row.pack_start(move_name, False, False, 0)
+        move_row.pack_start(move, False, False, 0)
+        box.pack_start(move_row, False, False, 0)
+        hold_name = kicker("Time")
+        hold_name.set_size_request(54, -1)
+        hold_name.set_valign(Gtk.Align.CENTER)
+        hold, self._point_chips, _choose_point = choice_row(
+            [(str(item["label"]), int(item["secs"])) for item in self.settings["point_choices"]],
+            self._point_secs,
+            self._pick_point,
+        )
+        self._hold_row = Gtk.Box(spacing=6)
+        self._hold_row.set_no_show_all(True)
+        self._hold_row.pack_start(hold_name, False, False, 0)
+        self._hold_row.pack_start(hold, False, False, 0)
+        box.pack_start(self._hold_row, False, False, 0)
         tools = Gtk.Box(spacing=8)
         self.show_clock = self._toggle("Show clock", self.settings["clock"])
         self.hour12 = self._toggle("12-hour", self.settings["hour12"])
@@ -965,6 +993,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._place_on_desk()
         self._loading = False
         self._draw_preview()
+        self._sync_hold()
         if self.settings["phone_lock"]:
             self.session.set_phone_lock(True)
         self._size_ready = True
@@ -1084,6 +1113,25 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._face = value if value in self._face_ids() else self.settings["face"]
         self.persist()
 
+    def _sync_hold(self):
+        if self._motion == "points":
+            self._hold_row.set_no_show_all(False)
+            self._hold_row.show_all()
+        else:
+            self._hold_row.hide()
+            self._hold_row.set_no_show_all(True)
+
+    def _pick_motion(self, value):
+        ids = {str(item["id"]) for item in self.settings["motions"]}
+        self._motion = value if value in ids else self.settings["motion"]
+        self._sync_hold()
+        self.persist()
+
+    def _pick_point(self, value):
+        choices = {int(item["secs"]) for item in self.settings["point_choices"]}
+        self._point_secs = int(value) if int(value) in choices else int(self.settings["point_secs"])
+        self.persist()
+
     def _pick_idle(self, value):
         self._idle_secs = int(value)
         if not self._loading:
@@ -1103,6 +1151,8 @@ class ControlWindow(Gtk.ApplicationWindow):
             "autostart": self.autostart.get_active(),
             "hour12": self.hour12.get_active(),
             "face": self._face,
+            "motion": self._motion,
+            "point_secs": int(self._point_secs),
             "todos": [dict(item) for item in self._todos],
             "brightness": self._default_bright,
         }
@@ -1113,6 +1163,8 @@ class ControlWindow(Gtk.ApplicationWindow):
             "face": data["face"],
             "hour12": data["hour12"],
             "todos": data["todos"],
+            "motion": data["motion"],
+            "point_secs": int(data["point_secs"]),
         }
 
     def persist(self):
@@ -1286,11 +1338,14 @@ class ControlWindow(Gtk.ApplicationWindow):
                 (item.get("text"), bool(item.get("done")), item.get("color"))
                 for item in style.get("todos") or []
             )
+            now = datetime.now().replace(second=0, microsecond=0)
             style_key = (
-                datetime.now().strftime("%Y%m%d%H%M"),
+                now.strftime("%Y%m%d%H%M"),
                 style.get("face"),
                 bool(style.get("hour12")),
                 todos,
+                style["motion"],
+                int(style["point_secs"]),
             )
             size = self._preview_size
             size_changed = (
@@ -1303,7 +1358,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             frame = self.clock.render_clock(
                 width,
                 height,
-                datetime.now(),
+                now,
                 time.monotonic(),
                 style,
             )
@@ -1314,6 +1369,19 @@ class ControlWindow(Gtk.ApplicationWindow):
             self._preview_size = (width, height)
         except Exception:
             return
+
+    def _schedule_minute(self):
+        now = datetime.now()
+        wait = (60 - now.second) * 1000 - now.microsecond // 1000 + 40
+        if wait < 40:
+            wait = 40
+        GLib.timeout_add(wait, self._on_minute)
+
+    def _on_minute(self):
+        self._preview_style = None
+        self._draw_preview()
+        self._schedule_minute()
+        return False
 
     def _pulse(self):
         self._pulse_n += 1

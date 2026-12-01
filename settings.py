@@ -64,6 +64,8 @@ def clock_style():
             "face": data["face"],
             "hour12": data["hour12"],
             "todos": data["todos"],
+            "motion": data["motion"],
+            "point_secs": int(data["point_secs"]),
         }
         _style_mtime = mtime
     return _style_cache

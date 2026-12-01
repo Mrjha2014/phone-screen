@@ -46,7 +46,7 @@
   "phone_lock": true,
   "autostart": true,
   "hour12": false,
-  "face": "hue",
+  "face": "orbit",
   "faces": [
     {
       "id": "orbit",
@@ -107,38 +107,7 @@
   "show_ring": true,
   "show_date": true,
   "show_day": true,
-  "todos": [
-    {
-      "text": "somthing",
-      "done": false,
-      "color": "#e2b15a"
-    },
-    {
-      "text": "somthing",
-      "done": false,
-      "color": "#e08a6a"
-    },
-    {
-      "text": "yoo",
-      "done": false,
-      "color": "#8fb59a"
-    },
-    {
-      "text": "yoooo",
-      "done": false,
-      "color": "#7eb0d4"
-    },
-    {
-      "text": "yoooooo",
-      "done": false,
-      "color": "#c4a4d4"
-    },
-    {
-      "text": "yooooooooo",
-      "done": false,
-      "color": "#e2b15a"
-    }
-  ],
+  "todos": [],
   "task_colors": [
     "#e2b15a",
     "#e08a6a",
@@ -206,5 +175,39 @@
     }
   ],
   "window_width": 960,
-  "window_height": 660
+  "window_height": 660,
+  "motion": "points",
+  "motions": [
+    {
+      "id": "drift",
+      "label": "Drift"
+    },
+    {
+      "id": "points",
+      "label": "Points"
+    }
+  ],
+  "point_secs": 5,
+  "point_choices": [
+    {
+      "secs": 5,
+      "label": "5s"
+    },
+    {
+      "secs": 10,
+      "label": "10s"
+    },
+    {
+      "secs": 20,
+      "label": "20s"
+    },
+    {
+      "secs": 30,
+      "label": "30s"
+    },
+    {
+      "secs": 60,
+      "label": "1m"
+    }
+  ]
 }

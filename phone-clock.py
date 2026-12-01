@@ -7,6 +7,7 @@ pixels are never lit for long.
 """
 
 import math
+import random
 import subprocess
 import sys
 import tempfile
@@ -310,11 +311,60 @@ def drift(t, span):
     return max(0.0, min(1.0, u)) * span
 
 
+# One movement at a time. Points uses 8 by 4 places.
+_motion = {"id": "drift", "secs": 10}
+POINT_COLS = 8
+POINT_ROWS = 4
+POINT_COUNT = POINT_COLS * POINT_ROWS
+POINT_GAP = 0.2
+
+
+def apply_motion(style):
+    _motion["id"] = str(style["motion"])
+    _motion["secs"] = int(style["point_secs"])
+
+
+def _deck(block):
+    """A random order of the same 32 places. The places themselves never move."""
+    order = list(range(POINT_COUNT))
+    random.Random(9041 + block).shuffle(order)
+    if block > 0:
+        previous = list(range(POINT_COUNT))
+        random.Random(9041 + block - 1).shuffle(previous)
+        if order[0] == previous[-1]:
+            order[0], order[1] = order[1], order[0]
+    return order
+
+
+def point_phase(t):
+    """Stay at one fixed point for the chosen seconds, then blink to another."""
+    secs = max(1, int(_motion["secs"]))
+    cycle = secs + POINT_GAP
+    step = int(t // cycle)
+    visible = (t % cycle) < secs
+    return _deck(step // POINT_COUNT)[step % POINT_COUNT], visible
+
+
+def point_offset(t, span_x, span_y):
+    index, _visible = point_phase(t)
+    col = index % POINT_COLS
+    row = index // POINT_COLS
+    x = 0.0 if span_x <= 0 else span_x * col / (POINT_COLS - 1)
+    y = 0.0 if span_y <= 0 else span_y * row / (POINT_ROWS - 1)
+    return x, y
+
+
+def motion_offset(t, span_x, span_y):
+    if _motion["id"] == "points":
+        return point_offset(t, span_x, span_y)
+    return drift(t, span_x), drift(t * 0.73 + 18.0, span_y)
+
+
 def place(t, width, height, group_w, group_h, pad):
-    return (
-        pad + drift(t, max(width - group_w - pad * 2, 0)),
-        pad + drift(t * 0.73 + 18.0, max(height - group_h - pad * 2, 0)),
-    )
+    span_x = max(width - group_w - pad * 2, 0)
+    span_y = max(height - group_h - pad * 2, 0)
+    x, y = motion_offset(t, span_x, span_y)
+    return pad + x, pad + y
 
 
 def caption_text(now, hour12):
@@ -522,7 +572,11 @@ def render_sweep(width, height, now, t, hour12):
     block_top_room = 20 * s
     block_h = (date_box[3] - date_box[1]) + 14 * s + (time_box[3] - time_box[1])
     free = max(bar_y - 18 * s - block_h - block_top_room, 0)
-    gy = block_top_room + drift(t * 0.6, free)
+    if _motion["id"] == "points":
+        _x, y = point_offset(t, 0, free)
+        gy = block_top_room + y
+    else:
+        gy = block_top_room + drift(t * 0.6, free)
     text_x = (width - time_w) / 2
     date_base = gy - date_box[1]
     time_y = date_base + date_box[3] + 14 * s - time_box[1]
@@ -1260,6 +1314,9 @@ RENDERERS = {
 def render_clock(width, height, now, t, style=None):
     if style is None:
         style = clock_style()
+    apply_motion(style)
+    if _motion["id"] == "points" and not point_phase(t)[1]:
+        return Image.new("RGBA", (width, height), (0, 0, 0, 255))
     face = style.get("face") or "orbit"
     hour12 = bool(style.get("hour12", False))
     render = RENDERERS.get(face)
@@ -1343,8 +1400,7 @@ def render_clock(width, height, now, t, style=None):
     group_w = ring + gap + block_w
     group_h = bottom - top
 
-    gx = pad + drift(t, max(width - group_w - pad * 2, 0))
-    gy = pad + drift(t * 0.73 + 18.0, max(height - group_h - pad * 2, 0))
+    gx, gy = place(t, width, height, group_w, group_h, pad)
     cy = gy - top
     text_x = gx + ring + gap
 
