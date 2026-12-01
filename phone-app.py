@@ -62,6 +62,10 @@ label.dot.off { color: #5e5a55; }
     background-color: #000000;
     border-radius: 20px;
 }
+scrolledwindow, viewport {
+    background-color: transparent;
+    border: none;
+}
 
 button {
     background-image: none;
@@ -414,10 +418,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         body = Gtk.Box(spacing=16)
         body.set_vexpand(True)
         page.pack_start(body, True, True, 0)
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        left.pack_start(self._build_stage(), True, True, 0)
-        left.pack_start(self._build_todos(), False, False, 0)
-        body.pack_start(left, True, True, 0)
+        body.pack_start(self._build_left(), True, True, 0)
         body.pack_start(self._build_side(), False, False, 0)
 
         page.pack_start(self._build_footer(), False, False, 0)
@@ -464,14 +465,26 @@ class ControlWindow(Gtk.ApplicationWindow):
         header.pack_start(self.primary, False, False, 0)
         return header
 
+    def _build_left(self):
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        left.pack_start(self._build_stage(), True, True, 0)
+        left.pack_start(self._build_idle(), False, False, 0)
+        return left
+
     def _build_stage(self):
         self.stage = Gtk.EventBox()
         self.stage.get_style_context().add_class("stage")
-        self.stage.set_size_request(420, 280)
+        self.stage.set_size_request(420, 220)
         self.preview = Gtk.Image()
-        self.preview.set_halign(Gtk.Align.CENTER)
-        self.preview.set_valign(Gtk.Align.CENTER)
-        self.stage.add(self.preview)
+        frame = Gtk.ScrolledWindow()
+        frame.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
+        frame.set_shadow_type(Gtk.ShadowType.NONE)
+        frame.set_propagate_natural_width(False)
+        frame.set_propagate_natural_height(False)
+        frame.set_hexpand(True)
+        frame.set_vexpand(True)
+        frame.add(self.preview)
+        self.stage.add(frame)
         return self.stage
 
     def _build_todos(self):
@@ -509,11 +522,12 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._todo_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_min_content_height(96)
-        scroll.set_max_content_height(140)
-        scroll.set_propagate_natural_height(True)
+        scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        scroll.set_min_content_height(120)
+        scroll.set_vexpand(True)
         scroll.add(self._todo_rows)
-        box.pack_start(scroll, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        card.set_vexpand(True)
         self._fill_todos()
         return card
 
@@ -630,7 +644,12 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_side(self):
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         side.set_size_request(390, -1)
+        side.set_vexpand(True)
+        side.pack_start(self._build_todos(), True, True, 0)
+        side.pack_start(self._build_display(), False, False, 0)
+        return side
 
+    def _build_display(self):
         display, display_box = self._card()
         display_box.pack_start(kicker("DISPLAY"), False, False, 0)
         options = [(item.replace("x", "×"), item) for item in RESOLUTIONS]
@@ -676,8 +695,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         vnc.pack_end(self.copy_btn, False, False, 0)
         display_box.pack_start(vnc, False, False, 0)
         self._paint_vnc()
-        side.pack_start(display, False, False, 0)
+        return display
 
+    def _build_idle(self):
         idle, idle_box = self._card()
         idle_box.pack_start(kicker("WHEN YOU LEAVE"), False, False, 0)
         idle_row, self._idle_chips, _choose_idle = choice_row(
@@ -731,8 +751,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         actions.pack_start(self.dim_button, True, True, 0)
         actions.pack_start(self.wake_button, True, True, 0)
         idle_box.pack_start(actions, False, False, 0)
-        side.pack_start(idle, False, False, 0)
-        return side
+        return idle
 
     def _build_footer(self):
         footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -1038,7 +1057,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             width = self.stage.get_allocated_width()
             height = self.stage.get_allocated_height()
             if width < 80 or height < 80:
-                width, height = 640, 360
+                return
             frame = self.clock.render_clock(
                 width,
                 height,
