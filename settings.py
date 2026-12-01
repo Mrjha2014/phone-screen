@@ -56,6 +56,7 @@ DEFAULTS = {
     "mode": "dim",
     "clock": True,
     "stay_awake": True,
+    "phone_lock": False,
     "autostart": False,
     "hour12": False,
     "face": "orbit",
@@ -90,7 +91,7 @@ def load():
         data["idle_secs"] = DEFAULTS["idle_secs"]
     data["mode"] = "sleep" if data.get("mode") == "sleep" else "dim"
     data["face"] = data.get("face") if data.get("face") in FACES else "orbit"
-    for key in ("clock", "stay_awake", "autostart", "hour12", "show_ring", "show_date", "show_day"):
+    for key in ("clock", "stay_awake", "phone_lock", "autostart", "hour12", "show_ring", "show_date", "show_day"):
         data[key] = bool(data.get(key))
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
     data["password"] = str(data.get("password") or "")
@@ -142,7 +143,7 @@ def load_from(raw):
         data["idle_secs"] = DEFAULTS["idle_secs"]
     data["mode"] = "sleep" if data.get("mode") == "sleep" else "dim"
     data["face"] = data.get("face") if data.get("face") in FACES else "orbit"
-    for key in ("clock", "stay_awake", "autostart", "hour12", "show_ring", "show_date", "show_day"):
+    for key in ("clock", "stay_awake", "phone_lock", "autostart", "hour12", "show_ring", "show_date", "show_day"):
         data[key] = bool(data.get(key))
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
     data["password"] = str(data.get("password") or "")

@@ -543,6 +543,17 @@ class ControlWindow(Gtk.ApplicationWindow):
             self._pick_limit,
         )
         charge.pack_start(limit_row, False, False, 0)
+        gap = Gtk.Box()
+        gap.set_size_request(12, -1)
+        charge.pack_start(gap, False, False, 0)
+        lock_name = kicker("LOCK")
+        lock_name.set_valign(Gtk.Align.CENTER)
+        charge.pack_start(lock_name, False, False, 0)
+        self.phone_lock = Gtk.Switch()
+        self.phone_lock.set_active(bool(self.settings.get("phone_lock")))
+        self.phone_lock.set_valign(Gtk.Align.CENTER)
+        self.phone_lock.connect("notify::active", self._on_phone_lock)
+        charge.pack_start(self.phone_lock, False, False, 0)
         column.pack_start(charge, False, False, 0)
         return column
 
@@ -567,6 +578,12 @@ class ControlWindow(Gtk.ApplicationWindow):
         ringer, zen = engine.paired_zen(value)
         self._show_profile(ringer, zen)
         self.session.set_dnd(value)
+
+    def _on_phone_lock(self, switch, *_args):
+        if self._loading:
+            return
+        self.persist()
+        self.session.set_phone_lock(switch.get_active())
 
     def _pick_limit(self, value):
         if self._loading or self._phone_guard:
@@ -917,6 +934,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._place_on_desk()
         self._loading = False
         self._draw_preview()
+        if self.settings.get("phone_lock"):
+            self.session.set_phone_lock(True)
         return False
 
     def _place_on_desk(self, *_args):
@@ -1026,6 +1045,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             "mode": self._mode,
             "clock": self.show_clock.get_active(),
             "stay_awake": self.stay.get_active(),
+            "phone_lock": self.phone_lock.get_active(),
             "autostart": self.autostart.get_active(),
             "hour12": self.hour12.get_active(),
             "face": self._face,

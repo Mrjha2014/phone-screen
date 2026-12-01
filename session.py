@@ -276,6 +276,10 @@ class Session:
         ringer, zen = paired_zen(mode)
         threading.Thread(target=self._profile_work, args=(ringer, zen), daemon=True).start()
 
+    def set_phone_lock(self, enabled):
+        self.settings["phone_lock"] = bool(enabled)
+        threading.Thread(target=self._phone_lock_work, args=(bool(enabled),), daemon=True).start()
+
     def set_charge_limit(self, level):
         threading.Thread(target=self._limit_work, args=(int(level),), daemon=True).start()
 
@@ -764,6 +768,39 @@ class Session:
             self._write_bright(value)
         self._push()
 
+    def _bvnc_lock(self):
+        """Task id of the phone's display app, and whether the phone is already pinned."""
+        code, out = self._adb(
+            "shell",
+            "dumpsys",
+            "activity",
+            "activities",
+            timeout=8,
+        )
+        if code != 0:
+            return None, False
+        task = None
+        pinned = False
+        for line in out.splitlines():
+            if "mLockTaskModeState=" in line and "PINNED" in line:
+                pinned = True
+            if "Task{" in line and "com.iiordanov.freebVNC" in line:
+                match = re.search(r"#(\d+)", line)
+                if match:
+                    task = match.group(1)
+        return task, pinned
+
+    def _phone_lock_work(self, enabled):
+        if enabled:
+            self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "1")
+            self._adb("shell", "settings", "put", "secure", "lock_to_app_exit_locked", "1")
+            task, pinned = self._bvnc_lock()
+            if task and not pinned:
+                self._adb("shell", "am", "task", "lock", task)
+            return
+        self._adb("shell", "am", "task", "lock", "stop")
+        self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "0")
+
     def _profile_work(self, ringer, zen):
         self._adb("shell", "cmd", "audio", "set-ringer-mode", RING_CMD[ringer])
         self._adb("shell", "settings", "put", "system", "ringer_mode", ringer)
@@ -807,6 +844,12 @@ class Session:
                     self.saved_bright = value
                     self._write_bright(value)
             self._read_phone()
+            if self.settings.get("phone_lock"):
+                task, pinned = self._bvnc_lock()
+                if task and not pinned:
+                    self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "1")
+                    self._adb("shell", "settings", "put", "secure", "lock_to_app_exit_locked", "1")
+                    self._adb("shell", "am", "task", "lock", task)
             self._push()
         finally:
             self._polling = False
