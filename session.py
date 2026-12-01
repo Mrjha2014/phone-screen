@@ -964,13 +964,15 @@ class Session:
         )
 
     def _launch_bvnc(self):
+        """Start bVNC again. A viewer left open from before the unplug is a dead connection."""
         port = int(self._opt("port"))
+        self._adb("reverse", f"tcp:{port}", f"tcp:{port}")
         password = quote(str(self.settings.get("password") or ""), safe="")
         uri = f"vnc://127.0.0.1:{port}?VncPassword={password}"
         self._adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         self._adb(
             "shell",
-            "am start -a android.intent.action.VIEW "
+            "am start -S -a android.intent.action.VIEW "
             f"-d '{uri}' "
             "-n com.iiordanov.freebVNC/com.iiordanov.bVNC.RemoteCanvasActivity",
         )
@@ -980,12 +982,15 @@ class Session:
             return
         self._vnc_opening = True
         try:
-            if not self._canvas_focused():
-                self._launch_bvnc()
-                for _ in range(20):
-                    if self._canvas_focused():
-                        break
-                    time.sleep(0.35)
+            self._launch_bvnc()
+            focused = False
+            for _ in range(20):
+                if self._canvas_focused():
+                    focused = True
+                    break
+                time.sleep(0.35)
+            if not focused:
+                return
             if self.settings["phone_lock"]:
                 self._phone_lock_work(True)
             self._vnc_ready = True
