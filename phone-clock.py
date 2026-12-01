@@ -6,13 +6,17 @@ and how much of the day is already gone. The group drifts so the same
 pixels are never lit for long.
 """
 
+import json
 import math
 import random
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 from datetime import datetime
+from pathlib import Path
 
 import gi
 
@@ -20,7 +24,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from settings import clock_style
 
@@ -1311,6 +1315,362 @@ RENDERERS = {
 }
 
 
+WEATHER_PATH = Path(__file__).resolve().parent / "weather.json"
+_weather_cache = None
+_weather_mtime = None
+
+
+def weather_report():
+    """Latest saved observation. None until a fetch has succeeded."""
+    global _weather_cache, _weather_mtime
+    try:
+        mtime = WEATHER_PATH.stat().st_mtime
+    except OSError:
+        return None
+    if _weather_cache is None or mtime != _weather_mtime:
+        try:
+            _weather_cache = json.loads(WEATHER_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            _weather_cache = None
+        _weather_mtime = mtime
+    return _weather_cache
+
+
+def weather_stamp():
+    report = weather_report()
+    if not report:
+        return None
+    return (
+        report.get("code"),
+        report.get("temperature"),
+        report.get("wind"),
+        report.get("is_day"),
+        report.get("fetched"),
+    )
+
+
+def _read_json(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "phone-screen"})
+    with urllib.request.urlopen(request, timeout=6) as handle:
+        return json.loads(handle.read().decode("utf-8"))
+
+
+def _locate():
+    for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+        try:
+            body = _read_json(url)
+        except Exception:
+            continue
+        lat = body.get("latitude", body.get("lat"))
+        lon = body.get("longitude", body.get("lon"))
+        if lat is None or lon is None:
+            continue
+        place = str(body.get("city") or body.get("region") or "")
+        return float(lat), float(lon), place
+    return None
+
+
+def refresh_weather():
+    """Look up this place once, then the current conditions."""
+    saved = weather_report() or {}
+    lat = saved.get("latitude")
+    lon = saved.get("longitude")
+    place = str(saved.get("place") or "")
+    if lat is None or lon is None:
+        located = _locate()
+        if located is None:
+            return None
+        lat, lon, place = located
+    current = _read_json(
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}"
+        "&current=temperature_2m,weather_code,is_day,wind_speed_10m&timezone=auto"
+    )["current"]
+    payload = {
+        "latitude": lat,
+        "longitude": lon,
+        "place": place,
+        "temperature": current["temperature_2m"],
+        "code": current["weather_code"],
+        "is_day": current.get("is_day", 1),
+        "wind": current.get("wind_speed_10m"),
+        "fetched": time.time(),
+    }
+    WEATHER_PATH.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    global _weather_cache, _weather_mtime
+    _weather_cache = None
+    _weather_mtime = None
+    return payload
+
+
+def weather_case(code):
+    """Every Open-Meteo weather code, grouped into one drawing."""
+    code = int(code)
+    if code == 0:
+        return "clear", "Clear"
+    if code == 1:
+        return "fair", "Fair"
+    if code == 2:
+        return "cloud", "Partly cloudy"
+    if code == 3:
+        return "cloud", "Overcast"
+    if code in (45, 48):
+        return "fog", "Fog"
+    if code in (51, 53, 55, 56, 57):
+        return "drizzle", "Drizzle"
+    if code in (61, 63, 65, 66, 67, 80, 81, 82):
+        return "rain", "Rain"
+    if code in (71, 73, 75, 77, 85, 86):
+        return "snow", "Snow"
+    if code in (95, 96, 99):
+        return "storm", "Storm"
+    return "cloud", "Cloudy"
+
+
+def weather_scene(report):
+    """Which animation to play for the saved observation."""
+    if not report or report.get("code") is None:
+        return "wait", "Weather", (168, 163, 154, 255)
+    kind, label = weather_case(report["code"])
+    day = bool(report.get("is_day", 1))
+    try:
+        windy = float(report.get("wind")) >= 25
+    except (TypeError, ValueError):
+        windy = False
+    if kind == "storm":
+        return "storm", label, (186, 206, 255, 255)
+    if kind == "rain":
+        return "rain", label, (126, 186, 232, 255)
+    if kind == "drizzle":
+        return "drizzle", label, (168, 206, 228, 255)
+    if kind == "snow":
+        return "snow", label, (230, 236, 244, 255)
+    if kind == "fog":
+        return "fog", label, (176, 180, 184, 255)
+    if windy:
+        return "wind", "Wind", (150, 214, 186, 255)
+    if kind == "clear" and day:
+        return "sun", label, (255, 196, 96, 255)
+    if kind == "clear":
+        return "moon", label, (220, 228, 242, 255)
+    if kind == "fair":
+        return "fair", label, (255, 186, 110, 255)
+    return "cloud", label, (186, 196, 210, 255)
+
+
+def _wash(draw, width, top, height, color):
+    draw.rectangle((0, top, width, height), fill=color)
+
+
+def _sun(draw, width, top, band, t, scale):
+    cx = width * 0.5
+    cy = top + band * 0.52
+    radius = max(8, band * 0.16)
+    for grow, alpha in ((2.4, 36), (1.7, 70), (1.15, 255)):
+        r = radius * grow
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 176, 64, alpha))
+    spin = t * 0.6
+    reach = radius * 2.15
+    ray = max(2, int(round(2.2 * scale)))
+    for step in range(12):
+        angle = spin + step * math.pi / 6
+        draw.line(
+            (
+                cx + math.cos(angle) * radius * 1.35,
+                cy + math.sin(angle) * radius * 1.35,
+                cx + math.cos(angle) * reach,
+                cy + math.sin(angle) * reach,
+            ),
+            fill=(255, 210, 120, 255),
+            width=ray,
+        )
+
+
+def _moon(draw, width, top, band, t, scale):
+    drift = math.sin(t * 0.5) * 10 * scale
+    cx = width * 0.5 + drift
+    cy = top + band * 0.52
+    radius = max(8, band * 0.18)
+    glow = radius * (1.7 + 0.08 * math.sin(t * 1.4))
+    draw.ellipse((cx - glow, cy - glow, cx + glow, cy + glow), fill=(150, 170, 210, 48))
+    for index in range(9):
+        phase = t * 0.8 + index
+        span = max(int(width - 20), 1)
+        sx = (index * 83 + 18 + math.sin(phase) * 16 * scale) % span + 8
+        sy = top + 8 * scale + ((index * 29 + math.cos(phase) * 8 * scale) % max(band * 0.72, 1))
+        twinkle = 80 + int(160 * (0.5 + 0.5 * math.sin(t * 2.6 + index)))
+        dot = max(2.0, (2.2 + (index % 3)) * scale * 0.7)
+        draw.ellipse((sx - dot, sy - dot, sx + dot, sy + dot), fill=(230, 236, 248, twinkle))
+    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=(214, 224, 240, 255))
+    cut = radius * 0.86
+    draw.ellipse((cx - radius * 0.15, cy - cut, cx + radius * 1.45, cy + cut), fill=(8, 12, 28, 255))
+
+
+def _cloud_blob(draw, cx, cy, scale, fill):
+    rx = 34 * scale
+    ry = 16 * scale
+    draw.ellipse((cx - rx, cy - ry * 0.4, cx + rx * 0.2, cy + ry), fill=fill)
+    draw.ellipse((cx - rx * 0.2, cy - ry * 1.3, cx + rx, cy + ry * 0.7), fill=fill)
+
+
+def _clouds(draw, width, top, band, t, scale, fill):
+    cy = top + band * 0.55
+    travel = (t * 22 * scale) % (width + 120 * scale)
+    _cloud_blob(draw, travel - 60 * scale, cy, scale, fill)
+    _cloud_blob(draw, travel - width * 0.45, cy + 6 * scale, scale * 0.75, fill)
+
+
+def _falling(draw, width, top, band, t, count, speed, length, color, thick, slant):
+    span = band + length
+    for index in range(count):
+        x = (index * 67 + 11) % max(width, 1)
+        phase = (index * 0.37) % 1.0
+        y = top - length + ((t * speed + phase) % 1.0) * span
+        draw.line((x, y, x - length * slant, y + length), fill=color, width=thick)
+
+
+def _snow(draw, width, top, band, t, scale):
+    count = max(10, width // 36)
+    for index in range(count):
+        phase = (index * 0.29) % 1.0
+        y = top + ((t * 0.18 + phase) % 1.0) * band
+        sway = math.sin(t * 1.3 + index) * 10 * scale
+        x = (index * 53 + sway) % max(width, 1)
+        dot = max(1.4, (2.2 + (index % 3)) * scale * 0.45)
+        draw.ellipse((x - dot, y - dot, x + dot, y + dot), fill=(236, 242, 248, 230))
+
+
+def _fog(draw, width, top, band, t, scale):
+    for index in range(5):
+        y = top + (index + 0.7) * band / 5
+        shift = math.sin(t * 0.4 + index) * 18 * scale
+        inset = (index % 2) * 24 * scale
+        draw.line(
+            (inset + shift, y, width - inset + shift, y),
+            fill=(190, 194, 198, 110),
+            width=max(3, int(round(7 * scale))),
+        )
+
+
+def _wind(draw, width, top, band, t, scale):
+    rows = 6
+    for index in range(rows):
+        y = top + (index + 0.55) * band / rows
+        span = (70 + (index % 3) * 46) * scale
+        speed = 70 + index * 18
+        x = ((t * speed + index * 130) % (width + span)) - span
+        color = (150, 214, 186, 230) if index % 2 == 0 else (176, 214, 236, 210)
+        draw.line((x, y, x + span, y), fill=color, width=max(2, int(round(2.4 * scale))))
+
+
+def _bolt(draw, x, top, band, scale, color, width):
+    """A jagged strike from the top of the weather band to the bottom."""
+    jag = 16 * scale
+    y0 = top + band * 0.02
+    y1 = top + band * 0.22
+    y2 = top + band * 0.46
+    y3 = top + band * 0.70
+    y4 = top + band * 0.96
+    spine = [
+        (x, y0),
+        (x - jag, y1),
+        (x + jag * 0.35, y1),
+        (x - jag * 1.15, y2),
+        (x + jag * 0.2, y2),
+        (x - jag * 0.7, y3),
+        (x + jag * 0.1, y4),
+    ]
+    draw.line(spine, fill=color, width=width)
+    draw.line(
+        [
+            spine[3],
+            (x - jag * 2.1, y3),
+            (x - jag * 1.5, y4),
+        ],
+        fill=color,
+        width=max(1, width - 1),
+    )
+
+
+def paint_weather(image, t):
+    """Animated weather across the whole frame, behind the clock."""
+    width, height = image.size
+    top = 0
+    band = height
+    scale = max(0.35, height / 540.0)
+    report = weather_report()
+    kind, label, color = weather_scene(report)
+    draw = ImageDraw.Draw(image)
+    grounds = {
+        "sun": (36, 18, 6, 255),
+        "moon": (8, 12, 28, 255),
+        "fair": (28, 18, 8, 255),
+        "cloud": (14, 16, 22, 255),
+        "fog": (20, 20, 22, 255),
+        "drizzle": (6, 14, 24, 255),
+        "rain": (4, 12, 26, 255),
+        "snow": (12, 14, 20, 255),
+        "storm": (3, 4, 14, 255),
+        "wind": (6, 16, 14, 255),
+    }
+    if kind in grounds:
+        _wash(draw, width, top, height, grounds[kind])
+    if kind == "sun":
+        _sun(draw, width, top, band, t, scale)
+    elif kind == "moon":
+        _moon(draw, width, top, band, t, scale)
+    elif kind == "fair":
+        _sun(draw, width * 0.72, top, band, t, scale)
+        _clouds(draw, width, top, band, t, scale, (196, 204, 214, 230))
+    elif kind == "cloud":
+        _clouds(draw, width, top, band, t, scale, (176, 186, 198, 240))
+        _clouds(draw, width, top + band * 0.08, band, t * 0.6 + 4, scale * 0.8, (140, 152, 168, 200))
+    elif kind == "fog":
+        _fog(draw, width, top, band, t, scale)
+    elif kind == "drizzle":
+        _falling(draw, width, top, band, t, max(8, width // 48), 0.85, 10 * scale, (176, 210, 230, 210), 1, 0.25)
+    elif kind == "rain":
+        _falling(draw, width, top, band, t, max(14, width // 28), 1.35, 22 * scale, (110, 176, 230, 235), max(1, int(scale)), 0.18)
+    elif kind == "snow":
+        _snow(draw, width, top, band, t, scale)
+    elif kind == "storm":
+        _falling(
+            draw, width, top, band, t,
+            max(18, width // 18), 1.8, 28 * scale,
+            (70, 110, 180, 220), max(1, int(round(scale))), 0.28,
+        )
+        beat = t % 1.5
+        strike = beat < 0.42 or 0.58 < beat < 0.78
+        if strike:
+            hot = beat < 0.10 or 0.58 < beat < 0.70
+            if hot:
+                flash = Image.new("RGBA", image.size, (0, 0, 0, 0))
+                ImageDraw.Draw(flash).rectangle((0, top, width, height), fill=(214, 226, 255, 150))
+                image.alpha_composite(flash)
+            anchor = width * (0.34 if beat < 0.5 else 0.66)
+            thick = max(3, int(round(5 * scale)))
+            _bolt(draw, anchor, top, band, scale, (150, 186, 255, 255), thick + 3)
+            _bolt(draw, anchor, top, band, scale, (255, 255, 255, 255), max(2, thick - 1))
+    elif kind == "wind":
+        _wind(draw, width, top, band, t, scale)
+    temp = None if not report else report.get("temperature")
+    caption = label if temp is None else f"{label}  {round(float(temp))}°"
+    face = font(max(12, 15 * scale), 560)
+    box = face.getbbox(caption, anchor="lt")
+    draw.text((18 * scale, height - (box[3] - box[1]) - 16 * scale), caption, font=face, fill=color)
+
+
+def _weather_behind(clock, t):
+    """Full-screen weather, with the clock figures kept on top."""
+    weather = Image.new("RGBA", clock.size, (0, 0, 0, 255))
+    paint_weather(weather, t)
+    red, green, blue, alpha = clock.split()
+    keep = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda p: 255 if p > 12 else 0)
+    clock.putalpha(ImageChops.multiply(alpha, keep))
+    weather.alpha_composite(clock)
+    return weather
+
+
 def render_clock(width, height, now, t, style=None):
     if style is None:
         style = clock_style()
@@ -1322,6 +1682,8 @@ def render_clock(width, height, now, t, style=None):
     render = RENDERERS.get(face)
     if render is not None:
         image = render(width, height, now, t, hour12)
+        if style.get("theme") == "weather":
+            image = _weather_behind(image, t)
         draw_tasks(image, style.get("todos"))
         return image
     show_ring = True
@@ -1479,6 +1841,8 @@ def render_clock(width, height, now, t, style=None):
             if fill_to - bar_x0 > 1.5 * s:
                 draw.line((bar_x0, row_y, fill_to, row_y), fill=INK, width=bar_w)
 
+    if style.get("theme") == "weather":
+        image = _weather_behind(image, t)
     draw_tasks(image, style.get("todos"))
     return image
 
@@ -1545,6 +1909,16 @@ class Clock(Gtk.Window):
         unload_stay_script()
         Gtk.main_quit()
 
+    def _load_weather(self):
+        try:
+            refresh_weather()
+        except Exception as exc:
+            print(f"weather: {exc}", file=sys.stderr)
+
+    def _load_weather_later(self):
+        threading.Thread(target=self._load_weather, daemon=True).start()
+        return True
+
     def _pin(self):
         load_stay_script()
         pin_to_phone()
@@ -1553,6 +1927,8 @@ class Clock(Gtk.Window):
     def _on_realize(self, _widget):
         self.stick()
         self._place_on_phone()
+        threading.Thread(target=self._load_weather, daemon=True).start()
+        GLib.timeout_add(10 * 60 * 1000, self._load_weather_later)
         GLib.timeout_add(50, self._pin)
         GLib.timeout_add(400, self._pin)
         GLib.timeout_add(1000, self._stay_on_phone)

@@ -1,4 +1,8 @@
 
+# Local database. It holds the VNC password and this machine's settings.
+settings.json
+weather.json
+
 # Python
 __pycache__/
 *.py[cod]

@@ -4,6 +4,7 @@
 import importlib.util
 import os
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -446,6 +447,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._face = self.settings["face"]
         self._motion = self.settings["motion"]
         self._point_secs = int(self.settings["point_secs"])
+        self._theme = self.settings["theme"]
         self._todos = [dict(item) for item in self.settings["todos"]]
 
         shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -915,6 +917,18 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_clock_controls(self):
         card, box = self._card()
         card.set_valign(Gtk.Align.START)
+        theme_name = kicker("Theme")
+        theme_name.set_size_request(54, -1)
+        theme_name.set_valign(Gtk.Align.CENTER)
+        theme, self._theme_chips, _choose_theme = choice_row(
+            [(str(item["label"]), str(item["id"])) for item in self.settings["themes"]],
+            self._theme,
+            self._pick_theme,
+        )
+        theme_row = Gtk.Box(spacing=6)
+        theme_row.pack_start(theme_name, False, False, 0)
+        theme_row.pack_start(theme, False, False, 0)
+        box.pack_start(theme_row, False, False, 0)
         faces, self._face_chips, _choose_face = linked_choice_rows(
             self._face_groups(),
             self._face,
@@ -994,6 +1008,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._loading = False
         self._draw_preview()
         self._sync_hold()
+        self._refresh_weather()
+        GLib.timeout_add(10 * 60 * 1000, self._refresh_weather)
         if self.settings["phone_lock"]:
             self.session.set_phone_lock(True)
         self._size_ready = True
@@ -1109,6 +1125,29 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._mode = value
         self.persist()
 
+    def _pick_theme(self, value):
+        ids = {str(item["id"]) for item in self.settings["themes"]}
+        self._theme = value if value in ids else self.settings["theme"]
+        self.persist()
+        if self._theme == "weather":
+            self._refresh_weather()
+
+    def _refresh_weather(self):
+        def work():
+            try:
+                self.clock.refresh_weather()
+            except Exception:
+                pass
+            GLib.idle_add(self._after_weather)
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _after_weather(self):
+        self._preview_style = None
+        self._draw_preview()
+        return False
+
     def _pick_face(self, value):
         self._face = value if value in self._face_ids() else self.settings["face"]
         self.persist()
@@ -1153,6 +1192,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             "face": self._face,
             "motion": self._motion,
             "point_secs": int(self._point_secs),
+            "theme": self._theme,
             "todos": [dict(item) for item in self._todos],
             "brightness": self._default_bright,
         }
@@ -1165,6 +1205,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             "todos": data["todos"],
             "motion": data["motion"],
             "point_secs": int(data["point_secs"]),
+            "theme": data["theme"],
         }
 
     def persist(self):
@@ -1346,6 +1387,9 @@ class ControlWindow(Gtk.ApplicationWindow):
                 todos,
                 style["motion"],
                 int(style["point_secs"]),
+                style["theme"],
+                self.clock.weather_stamp() if style["theme"] == "weather" else None,
+                int(time.monotonic() * 4) if style["theme"] == "weather" else None,
             )
             size = self._preview_size
             size_changed = (

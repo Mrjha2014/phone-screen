@@ -115,7 +115,7 @@
     "#7eb0d4",
     "#c4a4d4"
   ],
-  "brightness": 3728,
+  "brightness": 6552,
   "dim_floor": 1500,
   "sounds": [
     {
@@ -187,7 +187,7 @@
       "label": "Points"
     }
   ],
-  "point_secs": 5,
+  "point_secs": 10,
   "point_choices": [
     {
       "secs": 5,
@@ -208,6 +208,17 @@
     {
       "secs": 60,
       "label": "1m"
+    }
+  ],
+  "theme": "weather",
+  "themes": [
+    {
+      "id": "clock",
+      "label": "Clock"
+    },
+    {
+      "id": "weather",
+      "label": "Weather"
     }
   ]
 }
