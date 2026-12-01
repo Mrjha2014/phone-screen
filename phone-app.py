@@ -525,10 +525,12 @@ class ControlWindow(Gtk.ApplicationWindow):
         dnd_name = kicker("DND")
         dnd_name.set_valign(Gtk.Align.CENTER)
         controls.pack_start(dnd_name, False, False, 0)
-        self.dnd = Gtk.Switch()
-        self.dnd.set_valign(Gtk.Align.CENTER)
-        self.dnd.connect("notify::active", self._on_dnd)
-        controls.pack_start(self.dnd, False, False, 0)
+        dnd_row, self._dnd_chips, _choose_dnd = choice_row(
+            (("Off", "0"), ("Priority", "1"), ("Alarms", "3"), ("Silence", "2")),
+            None,
+            self._pick_dnd,
+        )
+        controls.pack_start(dnd_row, False, False, 0)
         column.pack_start(controls, False, False, 0)
 
         charge = Gtk.Box(spacing=8)
@@ -550,11 +552,11 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._phone_hold = time.monotonic() + 1.6
         self.session.set_ringer(value)
 
-    def _on_dnd(self, switch, *_args):
+    def _pick_dnd(self, value):
         if self._loading or self._phone_guard:
             return
         self._phone_hold = time.monotonic() + 1.6
-        self.session.set_dnd(switch.get_active())
+        self.session.set_dnd(value)
 
     def _pick_limit(self, value):
         if self._loading or self._phone_guard:
@@ -1177,7 +1179,9 @@ class ControlWindow(Gtk.ApplicationWindow):
                 if ringer in ("0", "1", "2"):
                     for chip in self._sound_chips:
                         chip.mark(chip.value == ringer)
-                self.dnd.set_active(bool(phone.get("dnd")))
+                zen = str(phone.get("zen") or "0")
+                for chip in self._dnd_chips:
+                    chip.mark(chip.value == zen)
                 limit = str(phone.get("limit_level") or 0) if phone.get("limit_on") else "0"
                 for chip in self._limit_chips:
                     chip.mark(chip.value == limit)
