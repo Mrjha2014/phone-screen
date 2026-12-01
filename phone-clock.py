@@ -53,26 +53,37 @@ def phone_monitor(display):
 
 
 PIN_JS = r"""
-var wins = workspace.windowList();
-for (var i = 0; i < wins.length; i++) {
-    var w = wins[i];
-    if (w.caption === "phone-clock") {
-        var outs = workspace.screens;
-        for (var s = 0; s < outs.length; s++) {
-            if (outs[s].name.indexOf("phone") !== -1) {
-                var g = outs[s].geometry;
-                w.noBorder = true;
-                w.keepAbove = true;
-                w.fullScreen = false;
-                var geo = w.frameGeometry;
-                geo.x = g.x;
-                geo.y = g.y;
-                geo.width = g.width;
-                geo.height = g.height;
-                w.frameGeometry = geo;
-                w.fullScreen = true;
-                print("CLOCKPIN " + outs[s].name + " " + g.width + "x" + g.height);
-            }
+function phoneScreen() {
+    var outs = workspace.screens;
+    var fallback = null;
+    for (var s = 0; s < outs.length; s++) {
+        var name = outs[s].name || "";
+        var g = outs[s].geometry;
+        if (name.indexOf("phone") !== -1) {
+            return outs[s];
+        }
+        if (g.x !== 0 || g.y !== 0) {
+            fallback = outs[s];
+        }
+    }
+    return fallback;
+}
+
+var screen = phoneScreen();
+if (screen) {
+    var wins = workspace.windowList();
+    for (var i = 0; i < wins.length; i++) {
+        var w = wins[i];
+        if (w.caption === "phone-clock") {
+            w.noBorder = true;
+            w.keepAbove = true;
+            w.minimized = false;
+            try { w.skipTaskbar = true; } catch (e) {}
+            try { w.skipPager = true; } catch (e) {}
+            try { w.skipSwitcher = true; } catch (e) {}
+            var g = w.frameGeometry;
+            print("CLOCKPIN " + screen.name + " " + g.x + "," + g.y + " " + g.width + "x" + g.height
+                + " taskbar=" + w.skipTaskbar + " switcher=" + w.skipSwitcher);
         }
     }
 }
@@ -386,14 +397,22 @@ def pil_to_pixbuf(image):
 
 
 class Clock(Gtk.Window):
-    def __init__(self, monitor_index):
+    """Borderless surface on the phone output. Not a desktop window."""
+
+    def __init__(self, monitor_index, geo):
         super().__init__(title="phone-clock")
+        self.set_type_hint(Gdk.WindowTypeHint.SPLASHSCREEN)
         self.set_decorated(False)
+        self.set_resizable(False)
         self.set_keep_above(True)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
         self.set_app_paintable(True)
+        self.set_default_size(geo.width, geo.height)
         self._monitor_index = monitor_index
+        self._geo = geo
         self._origin = time.monotonic()
         self._frame = None
         self._hold = None
@@ -407,20 +426,24 @@ class Clock(Gtk.Window):
         )
 
         self.view = Gtk.Image()
+        self.view.set_size_request(geo.width, geo.height)
         self.add(self.view)
         self.connect("realize", self._on_realize)
         self.connect("destroy", Gtk.main_quit)
 
     def _on_realize(self, _widget):
-        self.fullscreen_on_monitor(self.get_screen(), self._monitor_index)
-        GLib.timeout_add(200, pin_to_phone)
+        self.resize(self._geo.width, self._geo.height)
+        self.fullscreen_on_monitor(Gdk.Screen.get_default(), self._monitor_index)
+        GLib.idle_add(pin_to_phone)
+        GLib.timeout_add(400, pin_to_phone)
         GLib.timeout_add(FRAME_MS, self._tick)
 
     def _tick(self):
         width = self.get_allocated_width()
         height = self.get_allocated_height()
         if width < 100 or height < 100:
-            return True
+            width = self._geo.width
+            height = self._geo.height
         frame = render_clock(width, height, datetime.now(), time.monotonic() - self._origin, clock_style())
         pixbuf, hold = pil_to_pixbuf(frame)
         self._frame = frame
@@ -430,6 +453,8 @@ class Clock(Gtk.Window):
 
 
 def main():
+    GLib.set_prgname("phone-clock")
+    Gtk.Window.set_auto_startup_notification(False)
     display = Gdk.Display.get_default()
     found = phone_monitor(display)
     if found is None:
@@ -437,7 +462,7 @@ def main():
         return 1
     index, _monitor, geo = found
     print(f"clock on monitor {index} {geo.x},{geo.y} {geo.width}x{geo.height}", flush=True)
-    win = Clock(index)
+    win = Clock(index, geo)
     win.show_all()
     Gtk.main()
     return 0
