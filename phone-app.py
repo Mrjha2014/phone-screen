@@ -118,13 +118,12 @@ def kicker(text):
 
 
 def field(caption, widget):
-    row = Gtk.Box(spacing=10)
+    row = Gtk.Box(spacing=8)
     name = Gtk.Label(label=caption, xalign=0)
     name.get_style_context().add_class("quiet")
-    name.set_size_request(84, -1)
-    name.set_halign(Gtk.Align.START)
+    name.set_valign(Gtk.Align.CENTER)
     row.pack_start(name, False, False, 0)
-    row.pack_start(widget, True, True, 0)
+    row.pack_start(widget, False, False, 0)
     return row
 
 
@@ -462,7 +461,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.stack.set_transition_duration(120)
         self.stack.add_named(self._build_screen_view(), "screen")
         self.stack.add_named(self._build_phone_view(), "phone")
-        self.stack.add_named(self._build_clock_view(), "clock")
+        self.stack.add_named(self._build_todo_view(), "todo")
         self.stack.add_named(self._build_setup_view(), "setup")
         shell.pack_start(self.stack, True, True, 0)
         self._show_view("screen")
@@ -512,7 +511,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         for name, title in (
             ("screen", "Screen"),
             ("phone", "Phone"),
-            ("clock", "Clock"),
+            ("todo", "To do"),
             ("setup", "Setup"),
         ):
             button = Gtk.Button(label=title)
@@ -533,14 +532,22 @@ class ControlWindow(Gtk.ApplicationWindow):
                 context.remove_class("on")
 
     def _build_screen_view(self):
-        page = Gtk.Box(spacing=10)
-        page.pack_start(self._build_stage(), True, True, 0)
-        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        side.set_size_request(320, -1)
-        side.set_valign(Gtk.Align.START)
-        side.pack_start(self._build_brightness(), False, False, 0)
-        side.pack_start(self._build_idle(), False, False, 0)
-        page.pack_start(side, False, False, 0)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_valign(Gtk.Align.START)
+
+        clock_row = Gtk.Box(spacing=10)
+        clock_row.pack_start(self._build_stage(), True, True, 0)
+        clock_row.pack_start(self._build_clock_controls(), True, True, 0)
+        page.pack_start(clock_row, False, False, 0)
+
+        display_row = Gtk.Box(spacing=10)
+        brightness = self._build_brightness()
+        idle = self._build_idle()
+        brightness.set_valign(Gtk.Align.START)
+        idle.set_valign(Gtk.Align.START)
+        display_row.pack_start(brightness, True, True, 0)
+        display_row.pack_start(idle, True, True, 0)
+        page.pack_start(display_row, False, False, 0)
         return page
 
     def _fact(self, caption):
@@ -556,7 +563,6 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _labeled_row(self, title, options, selected, on_pick):
         row = Gtk.Box(spacing=8)
         name = kicker(title)
-        name.set_size_request(108, -1)
         name.set_valign(Gtk.Align.CENTER)
         chips, buttons, _choose = choice_row(options, selected, on_pick)
         row.pack_start(name, False, False, 0)
@@ -586,12 +592,11 @@ class ControlWindow(Gtk.ApplicationWindow):
 
         row = Gtk.Box(spacing=8)
         name = Gtk.Label(label="Keep the phone on this screen", xalign=0)
-        name.set_hexpand(True)
         self.phone_lock = Gtk.Switch()
         self.phone_lock.set_active(bool(self.settings.get("phone_lock")))
         self.phone_lock.set_valign(Gtk.Align.CENTER)
         self.phone_lock.connect("notify::active", self._on_phone_lock)
-        row.pack_start(name, True, True, 0)
+        row.pack_start(name, False, False, 0)
         row.pack_start(self.phone_lock, False, False, 0)
         box.pack_start(row, False, False, 0)
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -636,7 +641,8 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_stage(self):
         self.stage = Gtk.EventBox()
         self.stage.get_style_context().add_class("stage")
-        self.stage.set_size_request(360, 180)
+        self.stage.set_size_request(320, 200)
+        self.stage.set_hexpand(True)
         self.stage.set_vexpand(True)
         self.preview = PreviewImage()
         self.preview.set_hexpand(True)
@@ -647,11 +653,10 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_todos(self):
         card, box = self._card()
         head = Gtk.Box(spacing=8)
-        head.pack_start(kicker("Tasks"), False, False, 0)
+        head.pack_start(kicker("To do"), False, False, 0)
         self._todo_count = Gtk.Label(xalign=1)
         self._todo_count.get_style_context().add_class("quiet")
-        self._todo_count.set_hexpand(True)
-        head.pack_start(self._todo_count, True, True, 0)
+        head.pack_start(self._todo_count, False, False, 0)
         self._clear_done = Gtk.Button(label="Clear")
         self._clear_done.get_style_context().add_class("link")
         self._clear_done.set_no_show_all(True)
@@ -682,7 +687,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         scroll.set_shadow_type(Gtk.ShadowType.NONE)
         scroll.set_propagate_natural_height(True)
         scroll.set_min_content_height(0)
-        scroll.set_max_content_height(220)
+        scroll.set_max_content_height(460)
         scroll.add(self._todo_rows)
         scroll.set_no_show_all(True)
         box.pack_start(scroll, False, False, 0)
@@ -830,24 +835,34 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.port.set_max_length(5)
         self.port.set_alignment(1)
         self.port.set_input_purpose(Gtk.InputPurpose.DIGITS)
-        self.port.set_halign(Gtk.Align.END)
         self.port.set_size_request(88, -1)
         self.port.connect("focus-out-event", self._commit_text)
-        display_box.pack_start(field("Port", self.port), False, False, 0)
 
         secret = Gtk.Box(spacing=4)
         self.password = Gtk.Entry()
         self.password.set_visibility(False)
         self.password.set_text(self.settings["password"])
-        self.password.set_halign(Gtk.Align.END)
         self.password.set_size_request(140, -1)
         self.password.connect("focus-out-event", self._commit_text)
         self._reveal = Gtk.Button(label="Show")
         self._reveal.get_style_context().add_class("link")
         self._reveal.connect("clicked", self._toggle_password)
-        secret.pack_end(self._reveal, False, False, 0)
-        secret.pack_end(self.password, False, False, 0)
-        display_box.pack_start(field("Password", secret), False, False, 0)
+        secret.pack_start(self.password, True, True, 0)
+        secret.pack_start(self._reveal, False, False, 0)
+        pair = Gtk.Box(spacing=16)
+        pair.pack_start(field("Port", self.port), False, False, 0)
+        pair.pack_start(field("Password", secret), False, False, 0)
+        display_box.pack_start(pair, False, False, 0)
+
+        login = Gtk.Box(spacing=8)
+        login_name = Gtk.Label(label="Open when you log in", xalign=0)
+        self.autostart = Gtk.Switch()
+        self.autostart.set_active(self.settings["autostart"])
+        self.autostart.set_valign(Gtk.Align.CENTER)
+        self.autostart.connect("notify::active", self._on_switch)
+        login.pack_start(login_name, False, False, 0)
+        login.pack_start(self.autostart, False, False, 0)
+        display_box.pack_start(login, False, False, 0)
         return display
 
     def _build_idle(self):
@@ -868,12 +883,11 @@ class ControlWindow(Gtk.ApplicationWindow):
 
         stay_row = Gtk.Box(spacing=8)
         stay_name = Gtk.Label(label="Stay awake", xalign=0)
-        stay_name.set_hexpand(True)
         self.stay = Gtk.Switch()
         self.stay.set_active(self.settings["stay_awake"])
         self.stay.set_valign(Gtk.Align.CENTER)
         self.stay.connect("notify::active", self._on_switch)
-        stay_row.pack_start(stay_name, True, True, 0)
+        stay_row.pack_start(stay_name, False, False, 0)
         stay_row.pack_start(self.stay, False, False, 0)
         idle_box.pack_start(stay_row, False, False, 0)
         return idle
@@ -883,9 +897,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         head = Gtk.Box(spacing=8)
         name = Gtk.Label(label="Brightness", xalign=0)
         name.get_style_context().add_class("quiet")
-        name.set_hexpand(True)
-        self.bright_value = Gtk.Label(label="—", xalign=1)
-        head.pack_start(name, True, True, 0)
+        self.bright_value = Gtk.Label(label="—", xalign=0)
+        head.pack_start(name, False, False, 0)
         head.pack_start(self.bright_value, False, False, 0)
         box.pack_start(head, False, False, 0)
         self._bright_max = 4095
@@ -911,9 +924,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         box.pack_start(actions, False, False, 0)
         return card
 
-    def _build_clock_view(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    def _build_clock_controls(self):
         card, box = self._card()
+        card.set_valign(Gtk.Align.START)
         faces, self._face_chips, _choose_face = linked_choice_rows(
             self._face_groups(),
             self._face,
@@ -926,29 +939,18 @@ class ControlWindow(Gtk.ApplicationWindow):
         tools.pack_start(self.show_clock, False, False, 0)
         tools.pack_start(self.hour12, False, False, 0)
         box.pack_start(tools, False, False, 0)
-        card_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        card_box.pack_start(card, False, False, 0)
-        card_box.pack_start(self._build_todos(), False, False, 0)
+        return card
+
+    def _build_todo_view(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         page.set_valign(Gtk.Align.START)
-        page.pack_start(card_box, False, False, 0)
+        page.pack_start(self._build_todos(), False, False, 0)
         return page
 
     def _build_setup_view(self):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         page.set_valign(Gtk.Align.START)
         page.pack_start(self._build_display(), False, False, 0)
-        login, login_box = self._card()
-        row = Gtk.Box(spacing=8)
-        name = Gtk.Label(label="Open when you log in", xalign=0)
-        name.set_hexpand(True)
-        self.autostart = Gtk.Switch()
-        self.autostart.set_active(self.settings["autostart"])
-        self.autostart.set_valign(Gtk.Align.CENTER)
-        self.autostart.connect("notify::active", self._on_switch)
-        row.pack_start(name, True, True, 0)
-        row.pack_start(self.autostart, False, False, 0)
-        login_box.pack_start(row, False, False, 0)
-        page.pack_start(login, False, False, 0)
         quit_row = Gtk.Box()
         quit_button = Gtk.Button(label="Quit")
         quit_button.get_style_context().add_class("link")
