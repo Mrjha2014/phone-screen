@@ -149,6 +149,7 @@ class Session:
             code, model = self._adb("shell", "getprop", "ro.product.model", timeout=5)
             name = model if code == 0 and model else "the phone"
             self._capture_brightness()
+            self._apply_saved_brightness()
             port = int(self.settings.get("port") or 5900)
             self._adb("reverse", f"tcp:{port}", f"tcp:{port}")
             if self.settings.get("stay_awake", True):
@@ -278,6 +279,30 @@ class Session:
             self.saved_bright = 4000
             self._write_bright(4000)
         self._last_bright = current
+
+    def _saved_brightness(self):
+        raw = self.settings.get("brightness") if isinstance(self.settings, dict) else None
+        try:
+            target = int(raw)
+        except (TypeError, ValueError):
+            return None
+        if target <= 30:
+            return None
+        self._read_bright_max()
+        if self.bright_max:
+            target = min(target, int(self.bright_max))
+        return target
+
+    def _apply_saved_brightness(self):
+        """Put the phone on the brightness chosen for the next time the display starts."""
+        target = self._saved_brightness()
+        if target is None:
+            return
+        self.saved_bright = target
+        self._write_bright(target)
+        self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
+        self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
+        self._last_bright = target
 
     def _write_bright(self, value):
         try:

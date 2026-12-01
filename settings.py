@@ -63,6 +63,7 @@ DEFAULTS = {
     "show_date": True,
     "show_day": True,
     "todos": [],
+    "brightness": None,
 }
 
 _style_cache = None
@@ -94,7 +95,19 @@ def load():
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
     data["password"] = str(data.get("password") or "")
     data["todos"] = normalize_todos(data.get("todos"))
+    data["brightness"] = normalize_brightness(data.get("brightness"))
     return data
+
+
+def normalize_brightness(value):
+    """A saved phone brightness, or nothing if the user has not chosen one."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return min(number, 100000)
 
 
 def save(data):
@@ -134,6 +147,7 @@ def load_from(raw):
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
     data["password"] = str(data.get("password") or "")
     data["todos"] = normalize_todos(data.get("todos"))
+    data["brightness"] = normalize_brightness(data.get("brightness"))
     return data
 
 

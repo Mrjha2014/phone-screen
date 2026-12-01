@@ -431,6 +431,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._loading = True
         self._hold = None
         self._bright_hold = 0
+        self._default_bright = self.settings.get("brightness")
         self._external = False
         self._pulse_n = 0
         self._placed = False
@@ -767,8 +768,10 @@ class ControlWindow(Gtk.ApplicationWindow):
         bright_head.pack_start(self.bright_value, False, False, 0)
         idle_box.pack_start(bright_head, False, False, 0)
         self._bright_max = 4095
+        if self._default_bright:
+            self._bright_max = max(self._bright_max, int(self._default_bright))
         self.bright = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, self._bright_max, 1)
-        self.bright.set_value(2000)
+        self.bright.set_value(self._default_bright or 0)
         self.bright.set_draw_value(False)
         self.bright.connect("value-changed", self._on_bright_slide)
         self.bright.connect("button-press-event", self._hold_bright)
@@ -953,6 +956,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             "hour12": self.hour12.get_active(),
             "face": self._face,
             "todos": [dict(item) for item in self._todos],
+            "brightness": self._default_bright,
         }
 
     def _style(self):
@@ -1003,8 +1007,11 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _commit_bright(self, *_args):
         if self._loading:
             return False
+        value = int(self.bright.get_value())
+        self._default_bright = value
         self._bright_hold = time.monotonic() + 1.4
-        self.session.set_brightness(self.bright.get_value())
+        self.persist()
+        self.session.set_brightness(value)
         return False
 
     def _start(self):
@@ -1099,7 +1106,14 @@ class ControlWindow(Gtk.ApplicationWindow):
             self.bright.set_value(max(0, min(ceiling, int(bright))))
             self._loading = False
             self.bright_value.set_text(self._bright_text(bright))
-        elif bright is None and state != "running":
+        elif self._default_bright and time.monotonic() >= self._bright_hold:
+            ceiling = max(1, int(self._bright_max))
+            chosen = max(0, min(ceiling, int(self._default_bright)))
+            self._loading = True
+            self.bright.set_value(chosen)
+            self._loading = False
+            self.bright_value.set_text(self._bright_text(chosen))
+        elif bright is None and not self._default_bright and time.monotonic() >= self._bright_hold:
             self.bright_value.set_text("—")
 
     def _draw_preview(self):
