@@ -546,16 +546,26 @@ class ControlWindow(Gtk.ApplicationWindow):
         column.pack_start(charge, False, False, 0)
         return column
 
+    def _show_profile(self, ringer, zen):
+        for chip in self._sound_chips:
+            chip.mark(chip.value == ringer)
+        for chip in self._dnd_chips:
+            chip.mark(chip.value == zen)
+
     def _pick_sound(self, value):
         if self._loading or self._phone_guard:
             return
         self._phone_hold = time.monotonic() + 1.6
+        ringer, zen = engine.paired_ringer(value)
+        self._show_profile(ringer, zen)
         self.session.set_ringer(value)
 
     def _pick_dnd(self, value):
         if self._loading or self._phone_guard:
             return
         self._phone_hold = time.monotonic() + 1.6
+        ringer, zen = engine.paired_zen(value)
+        self._show_profile(ringer, zen)
         self.session.set_dnd(value)
 
     def _pick_limit(self, value):

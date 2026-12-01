@@ -52,6 +52,18 @@ RING_CMD = {"0": "SILENT", "1": "VIBRATE", "2": "NORMAL"}
 ZEN_CMD = {"0": "off", "1": "priority", "2": "none", "3": "alarms"}
 
 
+def paired_ringer(mode):
+    """Ring and vibrate clear Do Not Disturb. Silent turns it fully on."""
+    mode = str(mode)
+    return mode, ("2" if mode == "0" else "0")
+
+
+def paired_zen(mode):
+    """Priority still rings. Alarms and silence mute the ringer."""
+    mode = str(mode)
+    return ("2" if mode in ("0", "1") else "0"), mode
+
+
 def _section(text, name):
     marker = f"__{name}__"
     if marker not in text:
@@ -254,13 +266,15 @@ class Session:
         mode = str(mode)
         if mode not in RING_CMD:
             return
-        threading.Thread(target=self._ringer_work, args=(mode,), daemon=True).start()
+        ringer, zen = paired_ringer(mode)
+        threading.Thread(target=self._profile_work, args=(ringer, zen), daemon=True).start()
 
     def set_dnd(self, mode):
         mode = str(mode)
         if mode not in ZEN_CMD:
             return
-        threading.Thread(target=self._dnd_work, args=(mode,), daemon=True).start()
+        ringer, zen = paired_zen(mode)
+        threading.Thread(target=self._profile_work, args=(ringer, zen), daemon=True).start()
 
     def set_charge_limit(self, level):
         threading.Thread(target=self._limit_work, args=(int(level),), daemon=True).start()
@@ -750,14 +764,10 @@ class Session:
             self._write_bright(value)
         self._push()
 
-    def _ringer_work(self, mode):
-        self._adb("shell", "cmd", "audio", "set-ringer-mode", RING_CMD[mode])
-        self._adb("shell", "settings", "put", "system", "ringer_mode", mode)
-        self._read_phone()
-        self._push()
-
-    def _dnd_work(self, mode):
-        self._adb("shell", "cmd", "notification", "set_dnd", ZEN_CMD[mode])
+    def _profile_work(self, ringer, zen):
+        self._adb("shell", "cmd", "audio", "set-ringer-mode", RING_CMD[ringer])
+        self._adb("shell", "settings", "put", "system", "ringer_mode", ringer)
+        self._adb("shell", "cmd", "notification", "set_dnd", ZEN_CMD[zen])
         self._read_phone()
         self._push()
 
