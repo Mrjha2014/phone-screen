@@ -632,6 +632,145 @@ def draw_tasks(image, todos):
         draw_tracked(draw, more, pad + num_w + gap, y + 4 * s, kicker_face, QUIET, 1.2 * s, anchor="lt")
 
 
+ACCENTS = (
+    (226, 177, 90),
+    (224, 138, 106),
+    (143, 181, 154),
+    (126, 176, 212),
+    (196, 164, 212),
+)
+
+
+def blend(a, b, u):
+    return tuple(int(a[i] + (b[i] - a[i]) * u) for i in range(3)) + (255,)
+
+
+def palette_at(unit):
+    unit = unit % 1.0
+    pos = unit * len(ACCENTS)
+    index = int(pos) % len(ACCENTS)
+    nxt = (index + 1) % len(ACCENTS)
+    return blend(ACCENTS[index], ACCENTS[nxt], pos - int(pos))
+
+
+def render_hue(width, height, now, t, hour12):
+    """A colored ring with the time sitting in the middle."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    date = caption_text(now, hour12)
+    date_face = font(15 * s, 460)
+    date_track = 1.4 * s
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+    diameter = min(height * 0.70, width * 0.46)
+    r = diameter / 2
+    gap = 18 * s
+    group_w = max(diameter, date_w)
+    group_h = diameter + gap + (date_box[3] - date_box[1])
+    gx, gy = place(t, width, height, group_w, group_h, 28 * s)
+    cx = gx + (group_w - diameter) / 2 + r
+    cy = gy + r
+
+    composite_glow(image, cx, cy, diameter * 1.15)
+    stroke = max(10, int(round(18 * s)))
+    arc_r = r - 24 * s
+    box = (cx - arc_r, cy - arc_r, cx + arc_r, cy + arc_r)
+    steps = 96
+    sweep = 360 / steps
+    for i in range(steps):
+        draw.arc(box, -90 + i * sweep, -90 + (i + 1) * sweep + 1.4, fill=palette_at(i / steps), width=stroke)
+    ang = math.radians(-90 + sec_frac * 360)
+    bx = cx + math.cos(ang) * arc_r
+    by = cy + math.sin(ang) * arc_r
+    bead = 6.5 * s
+    draw.ellipse((bx - bead, by - bead, bx + bead, by + bead), fill=INK)
+
+    time_face = font(62 * s, 280)
+    cell = max(time_face.getlength(ch) for ch in "0123456789")
+    colon_w = time_face.getlength(":")
+    colon_gap = 6 * s
+    time_w = cell * 4 + colon_w + colon_gap * 2
+    time_box = time_face.getbbox("8", anchor="ls")
+    digit_mid = (time_box[1] + time_box[3]) / 2
+    time_y = cy - digit_mid
+    text_x = cx - time_w / 2
+    colon_box = time_face.getbbox(":", anchor="ls")
+    colon_shift = digit_mid - (colon_box[1] + colon_box[3]) / 2
+    draw_tabular(draw, hours, text_x, time_y, time_face, INK, anchor="ls")
+    colon_x = text_x + cell * 2 + colon_gap
+    draw.text((colon_x, time_y + colon_shift), ":", font=time_face, fill=INK, anchor="ls")
+    draw_tabular(draw, minutes, colon_x + colon_w + colon_gap, time_y, time_face, INK, anchor="ls")
+
+    line_x = gx + (group_w - date_w) / 2
+    line_y = gy + diameter + gap - date_box[1]
+    draw_tracked(draw, date, line_x, line_y, date_face, MUTED, date_track, anchor="ls")
+    return image
+
+
+def render_blocks(width, height, now, t, hour12):
+    """Each figure on its own color. The second runs along the bar underneath."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    digits = hours + minutes
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    date = caption_text(now, hour12)
+    date_face = font(15 * s, 480)
+    date_track = 1.4 * s
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+    cell = 112 * s
+    gap = 12 * s
+    colon_w = 36 * s
+    block_w = cell * 4 + gap * 2 + colon_w
+    bar_h = 6 * s
+    group_w = max(block_w, date_w)
+    group_h = (date_box[3] - date_box[1]) + 16 * s + cell + 16 * s + bar_h
+    gx, gy = place(t, width, height, group_w, group_h, 28 * s)
+
+    date_x = gx + (group_w - date_w) / 2
+    draw_tracked(draw, date, date_x, gy - date_box[1], date_face, MUTED, date_track, anchor="ls")
+    top = gy + (date_box[3] - date_box[1]) + 16 * s
+    origin = gx + (group_w - block_w) / 2
+    slots = (
+        origin,
+        origin + cell + gap,
+        origin + cell * 2 + gap + colon_w,
+        origin + cell * 3 + gap * 2 + colon_w,
+    )
+    face = font(72 * s, 580)
+    ink = (28, 22, 18, 255)
+    radius = min(22 * s, cell / 2 - 2)
+    for index, ch in enumerate(digits):
+        x = slots[index]
+        draw.rounded_rectangle(
+            (x, top, x + cell, top + cell),
+            radius=radius,
+            fill=ACCENTS[index] + (255,),
+        )
+        draw.text((x + cell / 2, top + cell / 2), ch, font=face, fill=ink, anchor="mm")
+    colon_x = origin + cell * 2 + gap + colon_w / 2
+    colon_face = font(60 * s, 360)
+    draw.text((colon_x, top + cell / 2), ":", font=colon_face, fill=INK, anchor="mm")
+
+    bar_y = top + cell + 16 * s
+    x0, x1 = origin, origin + block_w
+    stroke = max(3, int(round(4 * s)))
+    draw.line((x0, bar_y, x1, bar_y), fill=TRACK, width=stroke)
+    tip = x0 + (x1 - x0) * sec_frac
+    if tip - x0 > 2:
+        draw.line((x0, bar_y, tip, bar_y), fill=ACCENTS[4] + (255,), width=stroke)
+    bead = 5.5 * s
+    draw.ellipse((tip - bead, bar_y - bead, tip + bead, bar_y + bead), fill=ACCENTS[4] + (255,))
+    return image
+
+
 def render_clock(width, height, now, t, style=None):
     if style is None:
         style = clock_style()
@@ -647,6 +786,14 @@ def render_clock(width, height, now, t, style=None):
         return image
     if face == "sweep":
         image = render_sweep(width, height, now, t, hour12)
+        draw_tasks(image, style.get("todos"))
+        return image
+    if face == "hue":
+        image = render_hue(width, height, now, t, hour12)
+        draw_tasks(image, style.get("todos"))
+        return image
+    if face == "blocks":
+        image = render_blocks(width, height, now, t, hour12)
         draw_tasks(image, style.get("todos"))
         return image
     show_ring = True

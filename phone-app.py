@@ -26,7 +26,14 @@ AUTOSTART_DESKTOP = Path.home() / ".config" / "autostart" / "phone-screen.deskto
 
 RESOLUTIONS = ("2400x1080", "1600x720", "1200x540")
 IDLE_CHOICES = ((30, "30s"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m"))
-FACE_CHOICES = (("Orbit", "orbit"), ("Stack", "stack"), ("Hands", "hands"), ("Sweep", "sweep"))
+FACE_CHOICES = (
+    ("Orbit", "orbit"),
+    ("Stack", "stack"),
+    ("Hands", "hands"),
+    ("Sweep", "sweep"),
+    ("Hue", "hue"),
+    ("Blocks", "blocks"),
+)
 
 CSS = b"""
 window {
@@ -480,18 +487,24 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._clear_done.set_no_show_all(True)
         self._clear_done.connect("clicked", self._clear_finished)
         head.pack_start(self._clear_done, False, False, 0)
+        self._add_todo_btn = Gtk.Button(label="Add")
+        self._add_todo_btn.get_style_context().add_class("link")
+        self._add_todo_btn.connect("clicked", self._toggle_todo_entry)
+        head.pack_start(self._add_todo_btn, False, False, 0)
         box.pack_start(head, False, False, 0)
 
-        add_row = Gtk.Box(spacing=6)
+        self._add_row = Gtk.Box(spacing=6)
+        self._add_row.set_no_show_all(True)
         self._todo_entry = Gtk.Entry()
         self._todo_entry.set_placeholder_text("Add a task")
         self._todo_entry.connect("activate", self._add_todo)
-        add = Gtk.Button(label="Add")
-        add.get_style_context().add_class("ghost")
-        add.connect("clicked", self._add_todo)
-        add_row.pack_start(self._todo_entry, True, True, 0)
-        add_row.pack_start(add, False, False, 0)
-        box.pack_start(add_row, False, False, 0)
+        self._todo_entry.connect("key-press-event", self._todo_key)
+        save = Gtk.Button(label="Add")
+        save.get_style_context().add_class("ghost")
+        save.connect("clicked", self._add_todo)
+        self._add_row.pack_start(self._todo_entry, True, True, 0)
+        self._add_row.pack_start(save, False, False, 0)
+        box.pack_start(self._add_row, False, False, 0)
 
         self._todo_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         scroll = Gtk.ScrolledWindow()
@@ -553,12 +566,28 @@ class ControlWindow(Gtk.ApplicationWindow):
         row.pack_start(remove, False, False, 0)
         return row
 
+    def _toggle_todo_entry(self, *_args):
+        show = not self._add_row.get_visible()
+        self._add_row.set_visible(show)
+        if show:
+            self._todo_entry.grab_focus()
+        else:
+            self._todo_entry.set_text("")
+
+    def _todo_key(self, _entry, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self._add_row.set_visible(False)
+            self._todo_entry.set_text("")
+            return True
+        return False
+
     def _add_todo(self, *_args):
         text = " ".join(self._todo_entry.get_text().split())
         if not text:
             return
         self._todos.append({"text": text[:120], "done": False, "color": self._next_color()})
         self._todo_entry.set_text("")
+        self._add_row.set_visible(False)
         self._fill_todos()
         self.persist()
         self._draw_preview()
@@ -706,34 +735,38 @@ class ControlWindow(Gtk.ApplicationWindow):
         return side
 
     def _build_footer(self):
-        footer = Gtk.Box(spacing=8)
-        footer.pack_start(kicker("CLOCK"), False, False, 0)
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        faces = Gtk.Box(spacing=8)
+        faces.pack_start(kicker("CLOCK"), False, False, 0)
         face_row, self._face_chips, _choose_face = choice_row(
             FACE_CHOICES,
             self._face,
             self._pick_face,
         )
-        footer.pack_start(face_row, False, False, 0)
+        faces.pack_start(face_row, False, False, 0)
+        footer.pack_start(faces, False, False, 0)
+
+        tools = Gtk.Box(spacing=8)
         self.show_clock = self._toggle("On idle", self.settings["clock"])
         self.hour12 = self._toggle("12-hour", self.settings["hour12"])
         for chip in (self.show_clock, self.hour12):
-            footer.pack_start(chip, False, False, 0)
-
+            tools.pack_start(chip, False, False, 0)
         gap = Gtk.Box()
         gap.set_hexpand(True)
-        footer.pack_start(gap, True, True, 0)
+        tools.pack_start(gap, True, True, 0)
         login = Gtk.Label(label="At login")
         login.get_style_context().add_class("quiet")
-        footer.pack_start(login, False, False, 0)
+        tools.pack_start(login, False, False, 0)
         self.autostart = Gtk.Switch()
         self.autostart.set_active(self.settings["autostart"])
         self.autostart.set_valign(Gtk.Align.CENTER)
         self.autostart.connect("notify::active", self._on_switch)
-        footer.pack_start(self.autostart, False, False, 0)
+        tools.pack_start(self.autostart, False, False, 0)
         quit_button = Gtk.Button(label="Quit")
         quit_button.get_style_context().add_class("link")
         quit_button.connect("clicked", lambda *_: self._quit())
-        footer.pack_start(quit_button, False, False, 0)
+        tools.pack_start(quit_button, False, False, 0)
+        footer.pack_start(tools, False, False, 0)
         return footer
 
     def _card(self):
