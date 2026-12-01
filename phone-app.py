@@ -17,30 +17,12 @@ from PIL import Image, ImageDraw
 
 import session as engine
 from session import Session
-from settings import FACES, TASK_COLORS, load, save
+from settings import ensure, save
 
 ROOT = Path(__file__).resolve().parent
 ICON = ROOT / "phone-screen.png"
 APP_DESKTOP = Path.home() / ".local" / "share" / "applications" / "phone-screen.desktop"
 AUTOSTART_DESKTOP = Path.home() / ".config" / "autostart" / "phone-screen.desktop"
-
-RESOLUTIONS = ("2400x1080", "1600x720", "1200x540")
-IDLE_CHOICES = ((30, "30s"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m"))
-FACE_CHOICES = (
-    ("Orbit", "orbit"),
-    ("Stack", "stack"),
-    ("Hands", "hands"),
-    ("Sweep", "sweep"),
-    ("Hue", "hue"),
-    ("Blocks", "blocks"),
-)
-GAME_CHOICES = (
-    ("Arcade", "arcade"),
-    ("Radar", "radar"),
-    ("Pixel", "pixel"),
-    ("Boss", "boss"),
-    ("Lap", "lap"),
-)
 
 CSS = b"""
 window {
@@ -191,16 +173,6 @@ button.mark {
     background-color: transparent;
     background-image: none;
 }
-button.mark.c0 { border-color: #e2b15a; }
-button.mark.c1 { border-color: #e08a6a; }
-button.mark.c2 { border-color: #8fb59a; }
-button.mark.c3 { border-color: #7eb0d4; }
-button.mark.c4 { border-color: #c4a4d4; }
-button.mark.c0.on { background-color: #e2b15a; border-color: #e2b15a; }
-button.mark.c1.on { background-color: #e08a6a; border-color: #e08a6a; }
-button.mark.c2.on { background-color: #8fb59a; border-color: #8fb59a; }
-button.mark.c3.on { background-color: #7eb0d4; border-color: #7eb0d4; }
-button.mark.c4.on { background-color: #c4a4d4; border-color: #c4a4d4; }
 button.quiet-x {
     background-color: transparent;
     color: #8a847c;
@@ -222,9 +194,14 @@ def load_clock():
     return module
 
 
-def nearest_idle(seconds):
-    values = [item[0] for item in IDLE_CHOICES]
-    return min(values, key=lambda item: abs(item - int(seconds)))
+def color_css(colors):
+    rules = []
+    for index, color in enumerate(colors):
+        rules.append(f"button.mark.c{index} {{ border-color: {color}; }}")
+        rules.append(
+            f"button.mark.c{index}.on {{ background-color: {color}; border-color: {color}; }}"
+        )
+    return ("\n".join(rules) + "\n").encode()
 
 
 def build_icon(path, size=128):
@@ -406,8 +383,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         except Exception:
             pass
 
+        self.settings = ensure()
         css = Gtk.CssProvider()
-        css.load_from_data(CSS)
+        css.load_from_data(CSS + color_css(self.settings["task_colors"]))
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(),
             css,
@@ -415,7 +393,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         )
 
         self.clock = load_clock()
-        self.settings = load()
         self.session = Session(self._on_session)
         self.session.configure(self.settings)
         self._loading = True
@@ -431,8 +408,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._placed = False
         self._resolution = self.settings["resolution"]
         self._mode = self.settings["mode"]
-        self._idle_secs = nearest_idle(self.settings["idle_secs"])
-        self._face = self.settings["face"] if self.settings["face"] in FACES else "orbit"
+        self._idle_secs = int(self.settings["idle_secs"])
+        self._face = self.settings["face"]
         self._todos = [dict(item) for item in self.settings.get("todos") or []]
 
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
@@ -516,7 +493,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         sound_name.set_valign(Gtk.Align.CENTER)
         controls.pack_start(sound_name, False, False, 0)
         sound_row, self._sound_chips, _choose_sound = choice_row(
-            (("Ring", "2"), ("Vibrate", "1"), ("Silent", "0")),
+            self._labeled("sounds"),
             None,
             self._pick_sound,
         )
@@ -528,7 +505,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         dnd_name.set_valign(Gtk.Align.CENTER)
         controls.pack_start(dnd_name, False, False, 0)
         dnd_row, self._dnd_chips, _choose_dnd = choice_row(
-            (("Off", "0"), ("Priority", "1"), ("Alarms", "3"), ("Silence", "2")),
+            self._labeled("dnd"),
             None,
             self._pick_dnd,
         )
@@ -540,7 +517,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         limit_name.set_valign(Gtk.Align.CENTER)
         charge.pack_start(limit_name, False, False, 0)
         limit_row, self._limit_chips, _choose_limit = choice_row(
-            (("Off", "0"), ("80%", "80"), ("85%", "85"), ("90%", "90")),
+            self._labeled("charge_limits"),
             "0",
             self._pick_limit,
         )
@@ -750,18 +727,32 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.persist()
         self._draw_preview()
 
+    def _labeled(self, key):
+        return [(str(item["label"]), str(item["id"])) for item in self.settings[key]]
+
+    def _face_groups(self):
+        groups = {}
+        for item in self.settings["faces"]:
+            groups.setdefault(str(item["group"]), []).append((str(item["label"]), str(item["id"])))
+        return tuple((name.upper(), rows) for name, rows in groups.items())
+
+    def _face_ids(self):
+        return {str(item["id"]) for item in self.settings["faces"]}
+
     def _color_class(self, color):
+        colors = [str(item).lower() for item in self.settings["task_colors"]]
         try:
-            return f"c{TASK_COLORS.index(str(color or '').lower())}"
+            return f"c{colors.index(str(color or '').lower())}"
         except ValueError:
             return "c0"
 
     def _next_color(self):
+        colors = [str(item).lower() for item in self.settings["task_colors"]]
         used = {str(item.get("color") or "").lower() for item in self._todos}
-        for color in TASK_COLORS:
+        for color in colors:
             if color not in used:
                 return color
-        return TASK_COLORS[len(self._todos) % len(TASK_COLORS)]
+        return colors[len(self._todos) % len(colors)]
 
     def _clear_finished(self, *_args):
         self._todos = [item for item in self._todos if not item.get("done")]
@@ -780,8 +771,8 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_display(self):
         display, display_box = self._card()
         display_box.pack_start(kicker("DISPLAY"), False, False, 0)
-        options = [(item.replace("x", "×"), item) for item in RESOLUTIONS]
-        if self._resolution not in RESOLUTIONS:
+        options = [(item.replace("x", "×"), item) for item in self.settings["resolutions"]]
+        if self._resolution not in self.settings["resolutions"]:
             options.append((self._resolution.replace("x", "×"), self._resolution))
         row, self._res_chips, _choose = choice_row(options, self._resolution, self._pick_resolution)
         display_box.pack_start(row, False, False, 0)
@@ -829,13 +820,13 @@ class ControlWindow(Gtk.ApplicationWindow):
         idle, idle_box = self._card()
         idle_box.pack_start(kicker("WHEN YOU LEAVE"), False, False, 0)
         idle_row, self._idle_chips, _choose_idle = choice_row(
-            [(label, value) for value, label in IDLE_CHOICES],
+            [(item["label"], int(item["secs"])) for item in self.settings["idle_choices"]],
             self._idle_secs,
             self._pick_idle,
         )
         idle_box.pack_start(idle_row, False, False, 0)
         mode_row, self._mode_chips, _choose_mode = choice_row(
-            [("Dim + clock", "dim"), ("Screen off", "sleep")],
+            self._labeled("modes"),
             self._mode,
             self._pick_mode,
         )
@@ -887,7 +878,7 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_footer(self):
         footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         faces, self._face_chips, _choose_face = linked_choice_rows(
-            (("CLOCK", FACE_CHOICES), ("GAME", GAME_CHOICES)),
+            self._face_groups(),
             self._face,
             self._pick_face,
         )
@@ -1029,7 +1020,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.persist()
 
     def _pick_face(self, value):
-        self._face = value if value in FACES else "orbit"
+        self._face = value if value in self._face_ids() else self.settings["face"]
         self.persist()
 
     def _pick_idle(self, value):

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+import settings as store
 import gi
 
 gi.require_version("GLib", "2.0")
@@ -49,9 +50,13 @@ RADIO = {
     "GPRS": "2G",
     "GSM": "2G",
 }
-RING = {"0": "Silent", "1": "Vibrate", "2": "Ring"}
-RING_CMD = {"0": "SILENT", "1": "VIBRATE", "2": "NORMAL"}
-ZEN_CMD = {"0": "off", "1": "priority", "2": "none", "3": "alarms"}
+def command_map(items):
+    return {str(item["id"]): str(item["command"]) for item in items}
+
+
+RING_CMD = command_map(store.DEFAULTS["sounds"])
+ZEN_CMD = command_map(store.DEFAULTS["dnd"])
+RING = set(RING_CMD)
 
 
 def paired_ringer(mode):
@@ -207,6 +212,23 @@ class Session:
     def configure(self, settings):
         self.settings = dict(settings)
 
+    def _opt(self, key):
+        if isinstance(self.settings, dict) and key in self.settings and self.settings[key] not in (None, ""):
+            return self.settings[key]
+        return store.DEFAULTS[key]
+
+    def _command(self, key, mode):
+        items = self.settings.get(key) if isinstance(self.settings, dict) else None
+        return command_map(items or store.DEFAULTS[key]).get(str(mode))
+
+    def _bright_target(self, current=None):
+        if current:
+            return int(current)
+        saved = self.settings.get("brightness") if isinstance(self.settings, dict) else None
+        if saved:
+            return int(saved)
+        return int(self._opt("dim_floor")) * 2
+
     def snapshot(self):
         return {
             "state": self._state,
@@ -276,7 +298,7 @@ class Session:
         self._revive_watch()
         if not (self.running and self.watch_ok and not self.pointer_on and not self.idle):
             return
-        wait = max(15, int(self.settings.get("idle_secs") or 120))
+        wait = max(15, int(self._opt("idle_secs")))
         if time.monotonic() - self.left_at >= wait:
             self.idle = True
             self._push()
@@ -300,14 +322,14 @@ class Session:
 
     def set_ringer(self, mode):
         mode = str(mode)
-        if mode not in RING_CMD:
+        if self._command("sounds", mode) is None:
             return
         ringer, zen = paired_ringer(mode)
         threading.Thread(target=self._profile_work, args=(ringer, zen), daemon=True).start()
 
     def set_dnd(self, mode):
         mode = str(mode)
-        if mode not in ZEN_CMD:
+        if self._command("dnd", mode) is None:
             return
         ringer, zen = paired_zen(mode)
         threading.Thread(target=self._profile_work, args=(ringer, zen), daemon=True).start()
@@ -344,11 +366,11 @@ class Session:
             name = model if code == 0 and model else "the phone"
             self._capture_brightness()
             self._apply_saved_brightness()
-            port = int(self.settings.get("port") or 5900)
+            port = int(self._opt("port"))
             self._adb("reverse", f"tcp:{port}", f"tcp:{port}")
             if self.settings.get("stay_awake", True):
                 self._adb("shell", "svc", "power", "stayon", "usb")
-            resolution = str(self.settings.get("resolution") or "2400x1080")
+            resolution = str(self._opt("resolution"))
             self._detail = f"Starting the {resolution} display on {name}"
             self._push()
             self._launch_krfb()
@@ -508,8 +530,8 @@ class Session:
             self.saved_bright = current
             self._write_bright(current)
         if not self.saved_bright:
-            self.saved_bright = 4000
-            self._write_bright(4000)
+            self.saved_bright = self._bright_target()
+            self._write_bright(self.saved_bright)
         self._last_bright = current
 
     def _saved_brightness(self):
@@ -569,9 +591,9 @@ class Session:
             pass
 
     def _launch_krfb(self):
-        resolution = str(self.settings.get("resolution") or "2400x1080")
-        password = str(self.settings.get("password") or "")
-        port = str(int(self.settings.get("port") or 5900))
+        resolution = str(self._opt("resolution"))
+        password = str(self._opt("password") or "")
+        port = str(int(self._opt("port")))
         if not password:
             raise RuntimeError("Set a VNC password before starting.")
         self._krfb = subprocess.Popen(
@@ -826,7 +848,7 @@ class Session:
         self._force_idle = False
         if not forced and (self.pointer_on or not self.idle):
             return
-        mode = self.settings.get("mode") or "dim"
+        mode = self._opt("mode")
         if mode == "sleep":
             self._adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
             self._stop_clock()
@@ -835,8 +857,8 @@ class Session:
             return
         if not self.saved_bright:
             self._capture_brightness()
-        target = int(self.saved_bright or 4000)
-        dim = max(target // 2, 1500)
+        target = self._bright_target(self.saved_bright)
+        dim = max(target // 2, int(self._opt("dim_floor")))
         self._dimmed_to = dim
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(dim))
@@ -846,7 +868,7 @@ class Session:
             self._stop_clock()
             self._push()
             return
-        if self.settings.get("clock", True) and (self.running or _krfb_alive()):
+        if self._opt("clock") and (self.running or _krfb_alive()):
             self._start_clock()
             self._detail = "Idle. The clock is on the phone."
         else:
@@ -858,7 +880,7 @@ class Session:
         self.left_at = time.monotonic()
         self._stop_clock()
         self._dimmed_to = None
-        mode = self.settings.get("mode") or "dim"
+        mode = self._opt("mode")
         if mode == "sleep":
             self._adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
             self._detail = "Phone woken"
@@ -870,7 +892,7 @@ class Session:
                 target = int(BRIGHT_FILE.read_text().strip())
             except ValueError:
                 pass
-        target = int(target or 4000)
+        target = self._bright_target(target)
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
         time.sleep(0.2)
@@ -944,7 +966,7 @@ class Session:
         )
 
     def _launch_bvnc(self):
-        port = int(self.settings.get("port") or 5900)
+        port = int(self._opt("port"))
         password = quote(str(self.settings.get("password") or ""), safe="")
         uri = f"vnc://127.0.0.1:{port}?VncPassword={password}"
         self._adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
@@ -1007,9 +1029,9 @@ class Session:
         self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "0")
 
     def _profile_work(self, ringer, zen):
-        self._adb("shell", "cmd", "audio", "set-ringer-mode", RING_CMD[ringer])
+        self._adb("shell", "cmd", "audio", "set-ringer-mode", self._command("sounds", ringer))
         self._adb("shell", "settings", "put", "system", "ringer_mode", ringer)
-        self._adb("shell", "cmd", "notification", "set_dnd", ZEN_CMD[zen])
+        self._adb("shell", "cmd", "notification", "set_dnd", self._command("dnd", zen))
         self._read_phone()
         self._push()
 
