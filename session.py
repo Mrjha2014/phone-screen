@@ -18,7 +18,21 @@ PHONE_SHELL = (
     "echo __ZEN__; settings get global zen_mode; "
     "echo __SIM__; getprop gsm.sim.operator.alpha; "
     "echo __NET__; getprop gsm.network.type; "
-    "echo __STATE__; getprop gsm.sim.state"
+    "echo __STATE__; getprop gsm.sim.state; "
+    "echo __BYPASS__; settings get system bypass_charge_state; "
+    "echo __LIMIT__; settings get system regular_charge_protection_switch_state; "
+    "echo __LIMIT_AT__; settings get system regular_charge_protection_open_power_level"
+)
+_MARKERS = (
+    "__BATTERY__",
+    "__RING__",
+    "__ZEN__",
+    "__SIM__",
+    "__NET__",
+    "__STATE__",
+    "__BYPASS__",
+    "__LIMIT__",
+    "__LIMIT_AT__",
 )
 
 RADIO = {
@@ -44,10 +58,18 @@ def _section(text, name):
     if marker not in text:
         return ""
     chunk = text.split(marker, 1)[1]
-    for other in ("__BATTERY__", "__RING__", "__ZEN__", "__SIM__", "__NET__", "__STATE__"):
+    for other in _MARKERS:
         if other != marker and other in chunk:
             chunk = chunk.split(other, 1)[0]
     return chunk.strip()
+
+
+def _setting(text, name):
+    lines = [line.strip() for line in _section(text, name).splitlines() if line.strip()]
+    if not lines:
+        return ""
+    value = lines[-1]
+    return "" if value == "null" else value
 
 
 def _field(text, key):
@@ -93,15 +115,22 @@ def parse_phone(text):
         sims.append(f"{name} {kind}".strip())
     sim_text = "  ·  ".join(part for part in sims if part) or "—"
 
-    ringer = _section(text, "RING").splitlines()[-1].strip() if _section(text, "RING") else ""
-    zen = _section(text, "ZEN").splitlines()[-1].strip() if _section(text, "ZEN") else "0"
+    ringer = _setting(text, "RING")
+    zen = _setting(text, "ZEN") or "0"
     if ringer not in RING:
         ringer = ""
+    try:
+        limit_level = int(_setting(text, "LIMIT_AT"))
+    except ValueError:
+        limit_level = 0
     return {
         "battery": battery_text,
         "sim": sim_text,
         "ringer": ringer,
         "dnd": zen not in ("", "0"),
+        "bypass": _setting(text, "BYPASS") == "1",
+        "limit_on": _setting(text, "LIMIT") == "1",
+        "limit_level": limit_level,
     }
 
 
@@ -231,6 +260,12 @@ class Session:
 
     def set_dnd(self, enabled):
         threading.Thread(target=self._dnd_work, args=(bool(enabled),), daemon=True).start()
+
+    def set_bypass(self, enabled):
+        threading.Thread(target=self._bypass_work, args=(bool(enabled),), daemon=True).start()
+
+    def set_charge_limit(self, level):
+        threading.Thread(target=self._limit_work, args=(int(level),), daemon=True).start()
 
     def poll_brightness(self):
         if self._polling:
@@ -725,6 +760,34 @@ class Session:
 
     def _dnd_work(self, enabled):
         self._adb("shell", "cmd", "notification", "set_dnd", "on" if enabled else "off")
+        self._read_phone()
+        self._push()
+
+    def _bypass_work(self, enabled):
+        # The battery app watches these and talks to the charger. 20% is its own minimum.
+        self._adb("shell", "settings", "put", "system", "bypass_charge_state", "1" if enabled else "0")
+        if enabled:
+            _code, current = self._adb("shell", "settings", "get", "system", "bypass_charge_value")
+            if current.strip() in ("", "null"):
+                self._adb("shell", "settings", "put", "system", "bypass_charge_value", "20")
+        self._read_phone()
+        self._push()
+
+    def _limit_work(self, level):
+        if level:
+            self._adb(
+                "shell", "settings", "put", "system",
+                "regular_charge_protection_open_power_level", str(level),
+            )
+            self._adb(
+                "shell", "settings", "put", "system",
+                "regular_charge_protection_switch_state", "1",
+            )
+        else:
+            self._adb(
+                "shell", "settings", "put", "system",
+                "regular_charge_protection_switch_state", "0",
+            )
         self._read_phone()
         self._push()
 
