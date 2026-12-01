@@ -21,6 +21,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 from PIL import Image, ImageDraw, ImageFont
 
+from settings import clock_style
+
 FRAME_MS = 80
 
 INK = (242, 240, 235, 255)
@@ -197,13 +199,20 @@ def drift(t, span):
     return max(0.0, min(1.0, u)) * span
 
 
-def render_clock(width, height, now, t):
+def render_clock(width, height, now, t, style=None):
+    if style is None:
+        style = clock_style()
+    show_ring = bool(style.get("show_ring", True))
+    show_date = bool(style.get("show_date", True))
+    show_day = bool(style.get("show_day", True))
+    hour12 = bool(style.get("hour12", False))
+
     s = height / 540.0
     image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
     draw = ImageDraw.Draw(image)
 
-    ring = 292 * s
-    gap = 46 * s
+    ring = 292 * s if show_ring else 0
+    gap = 46 * s if show_ring else 0
     pad = 20 * s
     time_face = font(132 * s, 250)
     second_face = font(50 * s, 250)
@@ -212,19 +221,24 @@ def render_clock(width, height, now, t):
     date_track = 1.5 * s
     meta_track = 1.4 * s
 
-    hours = now.strftime("%H")
+    hours = now.strftime("%I" if hour12 else "%H")
     minutes = now.strftime("%M")
     seconds = now.strftime("%S")
-    date = f"{now.strftime('%A').upper()}  ·  {now.day} {now.strftime('%B').upper()}"
+    parts = []
+    if show_date:
+        parts.append(f"{now.strftime('%A').upper()}  ·  {now.day} {now.strftime('%B').upper()}")
+    if hour12:
+        parts.append(now.strftime("%p"))
+    date = "   ·   ".join(parts)
 
     cell = max(time_face.getlength(ch) for ch in "0123456789")
     colon_w = time_face.getlength(":")
     colon_gap = 7 * s
-    colon_slot = colon_w + colon_gap * 2
-    time_w = cell * 4 + colon_slot
+    time_w = cell * 4 + colon_w + colon_gap * 2
     time_box = time_face.getbbox("8", anchor="ls")
-    date_w = text_width(date, date_face, date_track)
-    date_box = date_face.getbbox("H", anchor="ls")
+
+    date_w = text_width(date, date_face, date_track) if date else 0
+    date_box = date_face.getbbox("H", anchor="ls") if date else (0, 0, 0, 0)
     meta_box = meta_face.getbbox("DAY%", anchor="ls")
     meta_h = meta_box[3] - meta_box[1]
 
@@ -235,98 +249,115 @@ def render_clock(width, height, now, t):
     day_w = text_width("DAY", meta_face, meta_track)
     pct_w = text_width(pct, meta_face, meta_track)
 
-    block_w = max(time_w, date_w, day_w + pct_w + 96 * s)
-    # Time sits on the ring's center. Date and the day bar hang just beneath it.
-    time_baseline = -(time_box[1] + time_box[3]) / 2 - 8 * s
-    date_baseline = time_baseline + time_box[3] + 12 * s - date_box[1]
-    row_y = date_baseline + date_box[3] + 16 * s + meta_h / 2
-    top = min(-ring / 2, time_baseline + time_box[1])
-    bottom = max(ring / 2, row_y + meta_h / 2 + 4 * s)
+    block_w = time_w
+    if date:
+        block_w = max(block_w, date_w)
+    if show_day:
+        block_w = max(block_w, day_w + pct_w + 72 * s)
+
+    # With the ring, the figures sit on its center. Without it, they stack from the top.
+    if show_ring:
+        time_baseline = -(time_box[1] + time_box[3]) / 2 - 8 * s
+    else:
+        time_baseline = -time_box[1]
+    cursor = time_baseline + time_box[3]
+    date_baseline = None
+    if date:
+        date_baseline = cursor + 12 * s - date_box[1]
+        cursor = date_baseline + date_box[3]
+    row_local = None
+    if show_day:
+        row_local = cursor + 16 * s + meta_h / 2
+        cursor = row_local + meta_h / 2
+    text_top = time_baseline + time_box[1]
+    if show_ring:
+        top = min(-ring / 2, text_top)
+        bottom = max(ring / 2, cursor + 4 * s)
+    else:
+        top = text_top
+        bottom = cursor + 4 * s
     group_w = ring + gap + block_w
     group_h = bottom - top
 
     gx = pad + drift(t, max(width - group_w - pad * 2, 0))
     gy = pad + drift(t * 0.73 + 18.0, max(height - group_h - pad * 2, 0))
-    cx = gx + ring / 2
     cy = gy - top
+    text_x = gx + ring + gap
 
-    sprite = glow_sprite(ring * 2.15)
+    digit_mid = (time_box[1] + time_box[3]) / 2
+    glow_at = (gx + ring * 0.85, cy) if show_ring else (text_x + block_w * 0.4, cy + time_baseline + digit_mid)
+    sprite = glow_sprite((ring or block_w) * 1.6)
     image.alpha_composite(
         sprite,
-        (int(cx + ring * 0.35 - sprite.width / 2), int(cy - sprite.height / 2)),
+        (int(glow_at[0] - sprite.width / 2), int(glow_at[1] - sprite.height / 2)),
     )
 
-    outer = ring / 2 - 8 * s
-    arc_r = ring / 2 - 36 * s
-    for i in range(12):
-        ang = math.radians(-90 + i * 30)
-        length = 18 * s if i % 3 == 0 else 11 * s
-        inner = outer - length
-        draw.line(
-            (
-                cx + math.cos(ang) * inner,
-                cy + math.sin(ang) * inner,
-                cx + math.cos(ang) * outer,
-                cy + math.sin(ang) * outer,
-            ),
-            fill=INK if i % 3 == 0 else TICK,
-            width=max(2, int(round(2.4 * s))),
-        )
+    if show_ring:
+        cx = gx + ring / 2
+        outer = ring / 2 - 8 * s
+        arc_r = ring / 2 - 36 * s
+        for i in range(12):
+            ang = math.radians(-90 + i * 30)
+            length = 18 * s if i % 3 == 0 else 11 * s
+            inner = outer - length
+            draw.line(
+                (
+                    cx + math.cos(ang) * inner,
+                    cy + math.sin(ang) * inner,
+                    cx + math.cos(ang) * outer,
+                    cy + math.sin(ang) * outer,
+                ),
+                fill=INK if i % 3 == 0 else TICK,
+                width=max(2, int(round(2.4 * s))),
+            )
+        box = (cx - arc_r, cy - arc_r, cx + arc_r, cy + arc_r)
+        stroke = max(2, int(round(3.2 * s)))
+        draw.arc(box, 0, 360, fill=TRACK, width=stroke)
+        sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+        sweep = sec_frac * 360
+        if sweep > 0.4:
+            draw.arc(box, -90, -90 + sweep, fill=INK, width=stroke)
+        theta = math.radians(-90 + sweep)
+        dx = cx + math.cos(theta) * arc_r
+        dy = cy + math.sin(theta) * arc_r
+        dot = 5.0 * s
+        halo = 14 * s
+        draw.ellipse((dx - halo, dy - halo, dx + halo, dy + halo), fill=(242, 240, 235, 48))
+        draw.ellipse((dx - dot, dy - dot, dx + dot, dy + dot), fill=INK)
+        draw.text((cx, cy + time_baseline + digit_mid), seconds, font=second_face, fill=INK, anchor="mm")
 
-    box = (cx - arc_r, cy - arc_r, cx + arc_r, cy + arc_r)
-    stroke = max(2, int(round(3.2 * s)))
-    draw.arc(box, 0, 360, fill=TRACK, width=stroke)
-
-    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
-    sweep = sec_frac * 360
-    if sweep > 0.4:
-        draw.arc(box, -90, -90 + sweep, fill=INK, width=stroke)
-
-    theta = math.radians(-90 + sweep)
-    dx = cx + math.cos(theta) * arc_r
-    dy = cy + math.sin(theta) * arc_r
-    dot = 5.0 * s
-    halo = 14 * s
-    draw.ellipse((dx - halo, dy - halo, dx + halo, dy + halo), fill=(242, 240, 235, 48))
-    draw.ellipse((dx - dot, dy - dot, dx + dot, dy + dot), fill=INK)
-
-    text_x = gx + ring + gap
     time_y = cy + time_baseline
-    # The font colon sits on the x-height. Lift it to the middle of the figures.
-    digit_mid = (time_box[1] + time_box[3]) / 2
     colon_box = time_face.getbbox(":", anchor="ls")
     colon_shift = digit_mid - (colon_box[1] + colon_box[3]) / 2
-    second_y = time_y + digit_mid
-    draw.text((cx, second_y), seconds, font=second_face, fill=INK, anchor="mm")
     draw_tabular(draw, hours, text_x, time_y, time_face, INK, anchor="ls")
     colon_x = text_x + cell * 2 + colon_gap
     draw.text((colon_x, time_y + colon_shift), ":", font=time_face, fill=INK, anchor="ls")
     draw_tabular(draw, minutes, colon_x + colon_w + colon_gap, time_y, time_face, INK, anchor="ls")
 
-    date_y = cy + date_baseline
-    draw_tracked(draw, date, text_x, date_y, date_face, MUTED, date_track, anchor="ls")
+    if date_baseline is not None:
+        draw_tracked(draw, date, text_x, cy + date_baseline, date_face, MUTED, date_track, anchor="ls")
 
-    row_y = cy + row_y
-    draw_tracked(draw, "DAY", text_x, row_y, meta_face, QUIET, meta_track, anchor="lm")
-    draw_tracked(
-        draw,
-        pct,
-        text_x + block_w - pct_w,
-        row_y,
-        meta_face,
-        QUIET,
-        meta_track,
-        anchor="lm",
-    )
-
-    bar_x0 = text_x + day_w + 18 * s
-    bar_x1 = text_x + block_w - pct_w - 18 * s
-    if bar_x1 - bar_x0 > 28 * s:
-        bar_w = max(2, int(round(3 * s)))
-        draw.line((bar_x0, row_y, bar_x1, row_y), fill=TRACK, width=bar_w)
-        fill_to = bar_x0 + (bar_x1 - bar_x0) * day_frac
-        if fill_to - bar_x0 > 1.5 * s:
-            draw.line((bar_x0, row_y, fill_to, row_y), fill=INK, width=bar_w)
+    if row_local is not None:
+        row_y = cy + row_local
+        draw_tracked(draw, "DAY", text_x, row_y, meta_face, QUIET, meta_track, anchor="lm")
+        draw_tracked(
+            draw,
+            pct,
+            text_x + block_w - pct_w,
+            row_y,
+            meta_face,
+            QUIET,
+            meta_track,
+            anchor="lm",
+        )
+        bar_x0 = text_x + day_w + 14 * s
+        bar_x1 = text_x + block_w - pct_w - 14 * s
+        if bar_x1 - bar_x0 > 24 * s:
+            bar_w = max(2, int(round(3 * s)))
+            draw.line((bar_x0, row_y, bar_x1, row_y), fill=TRACK, width=bar_w)
+            fill_to = bar_x0 + (bar_x1 - bar_x0) * day_frac
+            if fill_to - bar_x0 > 1.5 * s:
+                draw.line((bar_x0, row_y, fill_to, row_y), fill=INK, width=bar_w)
 
     return image
 
@@ -390,7 +421,7 @@ class Clock(Gtk.Window):
         height = self.get_allocated_height()
         if width < 100 or height < 100:
             return True
-        frame = render_clock(width, height, datetime.now(), time.monotonic() - self._origin)
+        frame = render_clock(width, height, datetime.now(), time.monotonic() - self._origin, clock_style())
         pixbuf, hold = pil_to_pixbuf(frame)
         self._frame = frame
         self._hold = hold

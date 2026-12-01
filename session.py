@@ -1,0 +1,563 @@
+"""Virtual phone display: krfb, pointer watch, idle brightness, clock."""
+
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("GLib", "2.0")
+from gi.repository import GLib
+
+ROOT = Path(__file__).resolve().parent
+WATCH_JS = ROOT / "phonewatch.js"
+CLOCK_PY = ROOT / "phone-clock.py"
+BRIGHT_FILE = Path("/tmp/phone-screen.brightness")
+KWIN_ID_FILE = Path("/tmp/phone-screen.kwinscript")
+CLOCK_PID_FILE = Path("/tmp/phone-screen.clock")
+
+
+def _run(args, timeout=12):
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return result.returncode, (result.stdout or "").strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+        return 1, str(exc)
+
+
+class Session:
+    def __init__(self, emit):
+        self.emit = emit
+        self.settings = {}
+        self.pointer_on = False
+        self.idle = False
+        self.running = False
+        self.watch_ok = False
+        self.left_at = time.monotonic()
+        self.saved_bright = None
+        self.saved_mode = None
+        self._state = "stopped"
+        self._detail = "Display is off"
+        self._last_bright = None
+        self._gen = 0
+        self._cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._adb_lock = threading.Lock()
+        self._krfb = None
+        self._journal = None
+        self._clock = None
+        self._kwin_id = None
+        self._force_idle = False
+        self._dimmed_to = None
+        self._polling = False
+
+    def configure(self, settings):
+        self.settings = dict(settings)
+
+    def snapshot(self):
+        return {
+            "state": self._state,
+            "detail": self._detail,
+            "pointer": self.pointer_on,
+            "idle": self.idle,
+            "brightness": self._last_bright,
+            "saved": self.saved_bright,
+            "running": self.running,
+            "left_at": self.left_at,
+        }
+
+    def _push(self):
+        payload = self.snapshot()
+        GLib.idle_add(self._deliver, payload)
+
+    def _deliver(self, payload):
+        self.emit(payload)
+        return False
+
+    def _alive(self, gen):
+        return gen == self._gen and not self._cancel.is_set()
+
+    def start(self):
+        if self._state in ("starting", "running", "stopping"):
+            return
+        self._gen += 1
+        gen = self._gen
+        self._cancel.clear()
+        threading.Thread(target=self._start, args=(gen,), daemon=True).start()
+
+    def stop(self):
+        if self._state == "stopping":
+            return
+        self._gen += 1
+        self._cancel.set()
+        self._state = "stopping"
+        self._detail = "Stopping the display"
+        self._push()
+        threading.Thread(target=self._finish_stop, daemon=True).start()
+
+    def tick(self):
+        if not (self.running and self.watch_ok and not self.pointer_on and not self.idle):
+            return
+        wait = max(15, int(self.settings.get("idle_secs") or 120))
+        if time.monotonic() - self.left_at >= wait:
+            self.idle = True
+            self._push()
+            threading.Thread(target=self._idle_work, daemon=True).start()
+
+    def dim_now(self):
+        self.idle = True
+        self._force_idle = True
+        self._push()
+        threading.Thread(target=self._idle_work, daemon=True).start()
+
+    def wake_now(self):
+        self.idle = False
+        self.left_at = time.monotonic()
+        self._push()
+        threading.Thread(target=self._wake_work, daemon=True).start()
+
+    def set_brightness(self, value):
+        value = int(value)
+        threading.Thread(target=self._brightness_work, args=(value,), daemon=True).start()
+
+    def poll_brightness(self):
+        if self._polling:
+            return
+        self._polling = True
+        threading.Thread(target=self._poll_work, daemon=True).start()
+
+    def _start(self, gen):
+        try:
+            self._state = "starting"
+            self._detail = "Waiting for the phone. Turn on USB debugging."
+            self._push()
+            self._stop_krfb()
+            while self._alive(gen):
+                if self._device_present():
+                    break
+                time.sleep(0.4)
+            if not self._alive(gen):
+                return
+            code, model = self._adb("shell", "getprop", "ro.product.model", timeout=5)
+            name = model if code == 0 and model else "the phone"
+            self._capture_brightness()
+            port = int(self.settings.get("port") or 5900)
+            self._adb("reverse", f"tcp:{port}", f"tcp:{port}")
+            if self.settings.get("stay_awake", True):
+                self._adb("shell", "svc", "power", "stayon", "usb")
+            resolution = str(self.settings.get("resolution") or "2400x1080")
+            self._detail = f"Starting the {resolution} display on {name}"
+            self._push()
+            self._launch_krfb()
+            for _ in range(10):
+                if not self._alive(gen):
+                    return
+                time.sleep(0.1)
+            if self._krfb is None or self._krfb.poll() is not None:
+                raise RuntimeError("The virtual display stopped as soon as it started.")
+            self.watch_ok = self._load_watch()
+            self._start_journal()
+            if not self._alive(gen):
+                return
+            self.running = True
+            self.pointer_on = False
+            self.idle = False
+            self.left_at = time.monotonic()
+            self._state = "running"
+            if self.watch_ok:
+                self._detail = f"{name}  ·  bVNC at localhost:{port}"
+            else:
+                self._detail = f"{name} is connected. Pointer watch failed, so it will not dim on its own."
+            self._push()
+            self.poll_brightness()
+        except Exception as exc:
+            if not self._alive(gen):
+                return
+            self._state = "error"
+            self._detail = str(exc)
+            self._teardown(restore=False)
+            self.running = False
+            self._push()
+
+    def _finish_stop(self):
+        self._teardown(restore=True)
+        self.pointer_on = False
+        self.idle = False
+        self.running = False
+        self.watch_ok = False
+        self._state = "stopped"
+        self._detail = "Display is off"
+        self._last_bright = None
+        self._push()
+
+    def _teardown(self, restore):
+        with self._lock:
+            self._stop_journal()
+            self._stop_clock()
+            self._unload_watch()
+            self._stop_krfb()
+            if restore:
+                self._restore_phone()
+
+    def _adb(self, *args, timeout=12):
+        with self._adb_lock:
+            return _run(["adb", *args], timeout=timeout)
+
+    def _device_present(self):
+        code, out = self._adb("devices", timeout=5)
+        if code != 0:
+            return False
+        for line in out.splitlines()[1:]:
+            if line.strip().endswith("\tdevice") or line.strip().endswith(" device"):
+                return True
+        return False
+
+    def _bright_value(self):
+        code, out = self._adb("shell", "settings", "get", "system", "screen_brightness", timeout=5)
+        if code != 0:
+            return None
+        try:
+            return int(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None
+
+    def _capture_brightness(self):
+        code, mode = self._adb("shell", "settings", "get", "system", "screen_brightness_mode", timeout=5)
+        if code == 0 and mode.strip().lstrip("-").isdigit():
+            self.saved_mode = mode.strip()
+        current = self._bright_value()
+        if current is not None and current > 30 and (not self.saved_bright or current >= self.saved_bright):
+            self.saved_bright = current
+            self._write_bright(current)
+        elif BRIGHT_FILE.is_file():
+            try:
+                stored = int(BRIGHT_FILE.read_text().strip())
+            except ValueError:
+                stored = None
+            if stored and stored > 30:
+                self.saved_bright = stored
+        if not self.saved_bright:
+            self.saved_bright = 4000
+            self._write_bright(4000)
+        self._last_bright = current
+
+    def _write_bright(self, value):
+        try:
+            BRIGHT_FILE.write_text(f"{int(value)}\n")
+        except OSError:
+            pass
+
+    def _restore_phone(self):
+        target = self.saved_bright
+        if BRIGHT_FILE.is_file():
+            try:
+                target = int(BRIGHT_FILE.read_text().strip())
+            except ValueError:
+                pass
+        if target:
+            self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
+            self._adb("shell", "settings", "put", "system", "screen_brightness", str(int(target)))
+        if self.saved_mode is not None:
+            self._adb(
+                "shell",
+                "settings",
+                "put",
+                "system",
+                "screen_brightness_mode",
+                str(self.saved_mode),
+            )
+        self._adb("reverse", "--remove-all", timeout=5)
+        self._adb("shell", "svc", "power", "stayon", "false", timeout=5)
+        try:
+            BRIGHT_FILE.unlink()
+        except OSError:
+            pass
+
+    def _launch_krfb(self):
+        resolution = str(self.settings.get("resolution") or "2400x1080")
+        password = str(self.settings.get("password") or "")
+        port = str(int(self.settings.get("port") or 5900))
+        if not password:
+            raise RuntimeError("Set a VNC password before starting.")
+        self._krfb = subprocess.Popen(
+            [
+                "krfb-virtualmonitor",
+                "--name",
+                "phone",
+                "--resolution",
+                resolution,
+                "--password",
+                password,
+                "--port",
+                port,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _stop_krfb(self):
+        proc = self._krfb
+        self._krfb = None
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        _run(["pkill", "-f", "krfb-virtualmonitor"], timeout=3)
+
+    def _load_watch(self):
+        self._unload_watch()
+        code, ident = _run(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting.loadScript",
+                str(WATCH_JS),
+                "phonewatch",
+            ],
+            timeout=8,
+        )
+        if code != 0 or not ident or ident.strip().lstrip("-") == "" or ident.strip().startswith("-"):
+            return False
+        try:
+            if int(ident.strip()) < 0:
+                return False
+        except ValueError:
+            return False
+        ident = ident.strip()
+        run_code, _out = _run(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                f"/Scripting/Script{ident}",
+                "org.kde.kwin.Script.run",
+            ],
+            timeout=8,
+        )
+        if run_code != 0:
+            return False
+        self._kwin_id = ident
+        try:
+            KWIN_ID_FILE.write_text(ident)
+        except OSError:
+            pass
+        return True
+
+    def _unload_watch(self):
+        ident = self._kwin_id
+        if not ident and KWIN_ID_FILE.is_file():
+            ident = KWIN_ID_FILE.read_text().strip()
+        if ident:
+            _run(
+                [
+                    "qdbus6",
+                    "org.kde.KWin",
+                    f"/Scripting/Script{ident}",
+                    "org.kde.kwin.Script.stop",
+                ],
+                timeout=4,
+            )
+        _run(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting.unloadScript",
+                "phonewatch",
+            ],
+            timeout=4,
+        )
+        self._kwin_id = None
+        try:
+            KWIN_ID_FILE.unlink()
+        except OSError:
+            pass
+
+    def _start_journal(self):
+        self._stop_journal()
+        proc = subprocess.Popen(
+            ["journalctl", "--user", "-f", "-n", "0", "-o", "cat"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        self._journal = proc
+        threading.Thread(target=self._read_journal, args=(proc,), daemon=True).start()
+
+    def _stop_journal(self):
+        proc = self._journal
+        self._journal = None
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def _read_journal(self, proc):
+        stream = proc.stdout
+        if stream is None:
+            return
+        for line in stream:
+            if "PHONEWATCH" not in line:
+                continue
+            on = _pointer_line(line)
+            if on is None:
+                continue
+            self._on_pointer(on)
+
+    def _on_pointer(self, on):
+        if not self.running:
+            return
+        if on and not self.pointer_on:
+            self.pointer_on = True
+            self._push()
+            threading.Thread(target=self._maybe_wake, daemon=True).start()
+        elif not on and self.pointer_on:
+            self.pointer_on = False
+            self.left_at = time.monotonic()
+            self._push()
+
+    def _maybe_wake(self):
+        current = self._bright_value()
+        if current is not None:
+            self._last_bright = current
+        target = self.saved_bright
+        stuck = current is not None and current <= 30 and (not target or target > 30)
+        if self.idle or stuck:
+            self._wake_work()
+        else:
+            self._push()
+
+    def _idle_work(self):
+        forced = self._force_idle
+        self._force_idle = False
+        if not forced and (self.pointer_on or not self.idle):
+            return
+        mode = self.settings.get("mode") or "dim"
+        if mode == "sleep":
+            self._adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
+            self._stop_clock()
+            self._detail = "The phone screen is off"
+            self._push()
+            return
+        if not self.saved_bright:
+            self._capture_brightness()
+        target = int(self.saved_bright or 4000)
+        dim = max(target // 2, 1500)
+        self._dimmed_to = dim
+        self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
+        self._adb("shell", "settings", "put", "system", "screen_brightness", str(dim))
+        self._last_bright = dim
+        if self.settings.get("clock", True) and (self.running or _krfb_alive()):
+            self._start_clock()
+            self._detail = "Idle. The clock is on the phone."
+        else:
+            self._detail = "Idle. The phone is dimmed."
+        self._push()
+
+    def _wake_work(self):
+        self.idle = False
+        self.left_at = time.monotonic()
+        self._stop_clock()
+        self._dimmed_to = None
+        mode = self.settings.get("mode") or "dim"
+        if mode == "sleep":
+            self._adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+            self._detail = "Phone woken"
+            self._push()
+            return
+        target = self.saved_bright
+        if BRIGHT_FILE.is_file():
+            try:
+                target = int(BRIGHT_FILE.read_text().strip())
+            except ValueError:
+                pass
+        target = int(target or 4000)
+        self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
+        self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
+        time.sleep(0.2)
+        now = self._bright_value()
+        if now is not None and now <= 30 and target > 30:
+            self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
+            now = self._bright_value()
+        self._last_bright = now if now is not None else target
+        self._detail = f"Brightness back to {target}"
+        self._push()
+
+    def _brightness_work(self, value):
+        self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
+        self._adb("shell", "settings", "put", "system", "screen_brightness", str(value))
+        self._last_bright = value
+        if value > 30:
+            self.saved_bright = value
+            self._write_bright(value)
+        self._push()
+
+    def _poll_work(self):
+        try:
+            value = self._bright_value()
+            if value is None:
+                return
+            self._last_bright = value
+            if self.running and self.pointer_on and value > 30 and self._dimmed_to is None:
+                self.saved_bright = value
+                self._write_bright(value)
+            self._push()
+        finally:
+            self._polling = False
+
+    def _start_clock(self):
+        self._stop_clock()
+        log = open("/tmp/phone-clock.log", "a", encoding="utf-8")
+        self._clock = subprocess.Popen(
+            [sys.executable, str(CLOCK_PY)],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            CLOCK_PID_FILE.write_text(str(self._clock.pid))
+        except OSError:
+            pass
+
+    def _stop_clock(self):
+        proc = self._clock
+        self._clock = None
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if CLOCK_PID_FILE.is_file():
+            try:
+                pid = int(CLOCK_PID_FILE.read_text().strip())
+                _run(["kill", str(pid)], timeout=2)
+            except ValueError:
+                pass
+            try:
+                CLOCK_PID_FILE.unlink()
+            except OSError:
+                pass
+        _run(["pkill", "-f", str(CLOCK_PY)], timeout=3)
+
+
+def _krfb_alive():
+    code, _out = _run(["pgrep", "-f", "krfb-virtualmonitor"], timeout=3)
+    return code == 0
+
+
+def _pointer_line(line):
+    if "PHONEWATCH_STATE" in line:
+        tail = line.split("PHONEWATCH_STATE", 1)[1]
+        return "on" in tail and "off" not in tail
+    if "PHONEWATCH_ON" in line:
+        return True
+    if "PHONEWATCH_OFF" in line:
+        return False
+    return None
