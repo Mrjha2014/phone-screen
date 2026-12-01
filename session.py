@@ -199,6 +199,7 @@ class Session:
         self._waking = False
         self._device_was_present = False
         self._device_misses = 0
+        self._settled_gone = False
         self._suppress_auto = False
         self._vnc_ready = False
         self._vnc_opening = False
@@ -319,7 +320,7 @@ class Session:
         threading.Thread(target=self._limit_work, args=(int(level),), daemon=True).start()
 
     def poll_brightness(self):
-        if self._polling:
+        if not self.running or self._polling:
             return
         self._polling = True
         threading.Thread(target=self._poll_work, daemon=True).start()
@@ -398,15 +399,37 @@ class Session:
         self._last_bright = None
         self._push()
 
-    def _teardown(self, restore):
+    def _teardown(self, restore, phone=True):
         with self._lock:
             self._stop_journal()
             self._stop_clock()
             self._unload_watch()
             self._stop_krfb()
-            self._phone_lock_work(False)
-            if restore:
-                self._restore_phone()
+            if phone:
+                self._phone_lock_work(False)
+                if restore:
+                    self._restore_phone()
+
+    def _drop_display(self):
+        """The phone is gone. Turn the virtual display off and reap its processes."""
+        if self._state == "stopping" or getattr(self, "_dropping", False):
+            return
+        self._dropping = True
+        try:
+            self._gen += 1
+            self._cancel.set()
+            self.running = False
+            self.idle = False
+            self.pointer_on = False
+            self.watch_ok = False
+            self._vnc_ready = False
+            self._vnc_opening = False
+            self._state = "stopped"
+            self._detail = "Phone unplugged. Display is off."
+            self._teardown(restore=False, phone=False)
+            self._push()
+        finally:
+            self._dropping = False
 
     def _adb(self, *args, timeout=12):
         with self._adb_lock:
@@ -570,13 +593,11 @@ class Session:
     def _stop_krfb(self):
         proc = self._krfb
         self._krfb = None
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if proc is not None:
+            self._reap(proc)
         _run(["pkill", "-f", "krfb-virtualmonitor"], timeout=3)
+        if proc is not None:
+            self._reap(proc)
 
     def _load_watch(self):
         with self._watch_lock:
@@ -679,12 +700,8 @@ class Session:
     def _stop_journal(self):
         proc = self._journal
         self._journal = None
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if proc is not None:
+            self._reap(proc, timeout=1)
 
     def _read_journal(self, proc):
         stream = proc.stdout
@@ -733,7 +750,7 @@ class Session:
         """Keep the pointer watch alive for a display this app did not launch."""
         if self._ensuring or time.monotonic() < self._ensure_after:
             return
-        if self._state in ("starting", "stopping"):
+        if self._state in ("starting", "stopping") or not self._device_was_present:
             return
         if not _krfb_alive():
             return
@@ -887,11 +904,22 @@ class Session:
                 self._device_misses += 1
                 if self._device_misses < 2:
                     return
-                self._device_was_present = False
-                self._suppress_auto = False
-                self._vnc_ready = False
+                if not self._settled_gone:
+                    self._settled_gone = True
+                    self._device_was_present = False
+                    self._suppress_auto = False
+                    self._vnc_ready = False
+                    if (
+                        self.running
+                        or self._state == "running"
+                        or self._krfb is not None
+                        or self._clock is not None
+                        or _krfb_alive()
+                    ):
+                        self._drop_display()
                 return
             self._device_misses = 0
+            self._settled_gone = False
             appeared = not self._device_was_present
             self._device_was_present = True
             if self._suppress_auto or self._state in ("starting", "stopping"):
@@ -903,7 +931,8 @@ class Session:
                 self._open_and_pin()
         finally:
             self._auto_checking = False
-            self._auto_after = time.monotonic() + 1.5
+            gap = 1.5 if self._device_was_present else 3
+            self._auto_after = time.monotonic() + gap
 
     def _canvas_focused(self):
         code, out = self._adb("shell", "dumpsys", "window", timeout=6)
@@ -1047,12 +1076,8 @@ class Session:
     def _stop_clock(self):
         proc = self._clock
         self._clock = None
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if proc is not None:
+            self._reap(proc, timeout=1)
         if CLOCK_PID_FILE.is_file():
             try:
                 pid = int(CLOCK_PID_FILE.read_text().strip())
@@ -1064,6 +1089,22 @@ class Session:
             except OSError:
                 pass
         _run(["pkill", "-f", str(CLOCK_PY)], timeout=3)
+        if proc is not None:
+            self._reap(proc, timeout=1)
+
+
+    def _reap(self, proc, timeout=2):
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def _krfb_alive():
