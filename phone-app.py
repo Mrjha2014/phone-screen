@@ -532,16 +532,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         column.pack_start(controls, False, False, 0)
 
         charge = Gtk.Box(spacing=8)
-        bypass_name = kicker("BYPASS")
-        bypass_name.set_valign(Gtk.Align.CENTER)
-        charge.pack_start(bypass_name, False, False, 0)
-        self.bypass = Gtk.Switch()
-        self.bypass.set_valign(Gtk.Align.CENTER)
-        self.bypass.connect("notify::active", self._on_bypass)
-        charge.pack_start(self.bypass, False, False, 0)
-        gap = Gtk.Box()
-        gap.set_size_request(12, -1)
-        charge.pack_start(gap, False, False, 0)
         limit_name = kicker("LIMIT")
         limit_name.set_valign(Gtk.Align.CENTER)
         charge.pack_start(limit_name, False, False, 0)
@@ -565,12 +555,6 @@ class ControlWindow(Gtk.ApplicationWindow):
             return
         self._phone_hold = time.monotonic() + 1.6
         self.session.set_dnd(switch.get_active())
-
-    def _on_bypass(self, switch, *_args):
-        if self._loading or self._phone_guard:
-            return
-        self._phone_hold = time.monotonic() + 1.6
-        self.session.set_bypass(switch.get_active())
 
     def _pick_limit(self, value):
         if self._loading or self._phone_guard:
@@ -1194,7 +1178,6 @@ class ControlWindow(Gtk.ApplicationWindow):
                     for chip in self._sound_chips:
                         chip.mark(chip.value == ringer)
                 self.dnd.set_active(bool(phone.get("dnd")))
-                self.bypass.set_active(bool(phone.get("bypass")))
                 limit = str(phone.get("limit_level") or 0) if phone.get("limit_on") else "0"
                 for chip in self._limit_chips:
                     chip.mark(chip.value == limit)

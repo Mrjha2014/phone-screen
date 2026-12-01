@@ -19,7 +19,6 @@ PHONE_SHELL = (
     "echo __SIM__; getprop gsm.sim.operator.alpha; "
     "echo __NET__; getprop gsm.network.type; "
     "echo __STATE__; getprop gsm.sim.state; "
-    "echo __BYPASS__; settings get system bypass_charge_state; "
     "echo __LIMIT__; settings get system regular_charge_protection_switch_state; "
     "echo __LIMIT_AT__; settings get system regular_charge_protection_open_power_level"
 )
@@ -30,7 +29,6 @@ _MARKERS = (
     "__SIM__",
     "__NET__",
     "__STATE__",
-    "__BYPASS__",
     "__LIMIT__",
     "__LIMIT_AT__",
 )
@@ -128,7 +126,6 @@ def parse_phone(text):
         "sim": sim_text,
         "ringer": ringer,
         "dnd": zen not in ("", "0"),
-        "bypass": _setting(text, "BYPASS") == "1",
         "limit_on": _setting(text, "LIMIT") == "1",
         "limit_level": limit_level,
     }
@@ -260,9 +257,6 @@ class Session:
 
     def set_dnd(self, enabled):
         threading.Thread(target=self._dnd_work, args=(bool(enabled),), daemon=True).start()
-
-    def set_bypass(self, enabled):
-        threading.Thread(target=self._bypass_work, args=(bool(enabled),), daemon=True).start()
 
     def set_charge_limit(self, level):
         threading.Thread(target=self._limit_work, args=(int(level),), daemon=True).start()
@@ -760,16 +754,6 @@ class Session:
 
     def _dnd_work(self, enabled):
         self._adb("shell", "cmd", "notification", "set_dnd", "on" if enabled else "off")
-        self._read_phone()
-        self._push()
-
-    def _bypass_work(self, enabled):
-        # The battery app watches these and talks to the charger. 20% is its own minimum.
-        self._adb("shell", "settings", "put", "system", "bypass_charge_state", "1" if enabled else "0")
-        if enabled:
-            _code, current = self._adb("shell", "settings", "get", "system", "bypass_charge_value")
-            if current.strip() in ("", "null"):
-                self._adb("shell", "settings", "put", "system", "bypass_charge_value", "20")
         self._read_phone()
         self._push()
 
