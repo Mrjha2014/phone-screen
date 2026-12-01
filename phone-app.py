@@ -766,7 +766,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         bright_head.pack_start(bright_name, True, True, 0)
         bright_head.pack_start(self.bright_value, False, False, 0)
         idle_box.pack_start(bright_head, False, False, 0)
-        self.bright = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 4095, 50)
+        self._bright_max = 4095
+        self.bright = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, self._bright_max, 1)
         self.bright.set_value(2000)
         self.bright.set_draw_value(False)
         self.bright.connect("value-changed", self._on_bright_slide)
@@ -978,8 +979,22 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.persist()
         self._draw_preview()
 
+    def _bright_text(self, value):
+        span = max(1, int(self._bright_max))
+        percent = int(round(100 * int(value) / span))
+        return f"{max(0, min(100, percent))}%"
+
+    def _apply_bright_max(self, maximum):
+        maximum = int(maximum)
+        if maximum < 255 or maximum == self._bright_max:
+            return
+        self._bright_max = maximum
+        self.bright.set_range(0, maximum)
+        step = max(1, maximum // 100)
+        self.bright.set_increments(step, step * 10)
+
     def _on_bright_slide(self, scale):
-        self.bright_value.set_text(str(int(scale.get_value())))
+        self.bright_value.set_text(self._bright_text(scale.get_value()))
 
     def _hold_bright(self, *_args):
         self._bright_hold = time.monotonic() + 30
@@ -1074,12 +1089,16 @@ class ControlWindow(Gtk.ApplicationWindow):
         for chip in self._res_chips:
             chip.set_sensitive(not locked)
 
+        bright_max = payload.get("bright_max")
+        if bright_max:
+            self._apply_bright_max(bright_max)
         bright = payload.get("brightness")
         if bright is not None and time.monotonic() >= self._bright_hold:
             self._loading = True
-            self.bright.set_value(max(0, min(4095, int(bright))))
+            ceiling = max(1, int(self._bright_max))
+            self.bright.set_value(max(0, min(ceiling, int(bright))))
             self._loading = False
-            self.bright_value.set_text(str(int(bright)))
+            self.bright_value.set_text(self._bright_text(bright))
         elif bright is None and state != "running":
             self.bright_value.set_text("—")
 

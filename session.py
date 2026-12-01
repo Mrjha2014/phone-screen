@@ -1,5 +1,6 @@
 """Virtual phone display: krfb, pointer watch, idle brightness, clock."""
 
+import re
 import subprocess
 import sys
 import threading
@@ -37,6 +38,7 @@ class Session:
         self.watch_ok = False
         self.left_at = time.monotonic()
         self.saved_bright = None
+        self.bright_max = None
         self.saved_mode = None
         self._state = "stopped"
         self._detail = "Display is off"
@@ -65,6 +67,7 @@ class Session:
             "pointer": self.pointer_on,
             "idle": self.idle,
             "brightness": self._last_bright,
+            "bright_max": self.bright_max,
             "saved": self.saved_bright,
             "running": self.running,
             "left_at": self.left_at,
@@ -217,6 +220,28 @@ class Session:
                 return True
         return False
 
+    def _read_bright_max(self):
+        """The phone's normal full brightness. Above this is a boost, not 100%."""
+        if self.bright_max:
+            return self.bright_max
+        code, out = self._adb(
+            "shell",
+            "dumpsys display | grep -E 'mScreenBrightnessNormalMaximum=|mCachedBrightnessInfo.brightnessMax='",
+            timeout=8,
+        )
+        if code != 0:
+            return None
+        normal = re.search(r"mScreenBrightnessNormalMaximum=([0-9]+)", out)
+        cached = re.search(r"mCachedBrightnessInfo\.brightnessMax=([0-9]+)", out)
+        match = normal or cached
+        if not match:
+            return None
+        found = int(match.group(1))
+        if found < 255:
+            return None
+        self.bright_max = found
+        return found
+
     def _bright_value(self):
         code, out = self._adb("shell", "settings", "get", "system", "screen_brightness", timeout=5)
         if code != 0:
@@ -238,6 +263,7 @@ class Session:
                 stored = None
         if stored and stored > 30 and (not self.saved_bright or stored > self.saved_bright):
             self.saved_bright = stored
+        self._read_bright_max()
         current = self._bright_value()
         # A dimmed panel must not replace the brightness we restore to.
         if (
@@ -564,6 +590,7 @@ class Session:
 
     def _poll_work(self):
         try:
+            self._read_bright_max()
             value = self._bright_value()
             if value is None:
                 return
