@@ -552,17 +552,103 @@ def render_sweep(width, height, now, t, hour12):
     return image
 
 
+def fit_line(text, face, max_width):
+    if text_width(text, face) <= max_width:
+        return text
+    ellipsis = "…"
+    trimmed = text
+    while trimmed and text_width(trimmed + ellipsis, face) > max_width:
+        trimmed = trimmed[:-1]
+    return (trimmed.rstrip() + ellipsis) if trimmed else ellipsis
+
+
+def accent(value):
+    text = str(value or "").lstrip("#")
+    if len(text) != 6:
+        return MUTED
+    try:
+        return tuple(int(text[i : i + 2], 16) for i in (0, 2, 4)) + (255,)
+    except ValueError:
+        return MUTED
+
+
+def draw_tasks(image, todos):
+    """Open tasks as a short numbered column. Done items stay off the clock."""
+    if not isinstance(todos, list):
+        return
+    open_items = [
+        (str(item["text"]), accent(item.get("color")))
+        for item in todos
+        if isinstance(item, dict) and item.get("text") and not item.get("done")
+    ]
+    if not open_items:
+        return
+    shown = open_items[:4]
+    extra = len(open_items) - len(shown)
+    width, height = image.size
+    s = height / 540.0
+    draw = ImageDraw.Draw(image)
+    kicker_face = font(max(13, 14 * s), 600)
+    num_face = font(max(15, 17 * s), 560)
+    text_face = font(max(18, 22 * s), 450)
+    pad = 32 * s
+    column = min(width * 0.38, 400 * s)
+    num_w = max(num_face.getlength(ch) for ch in "0123456789") * 2
+    gap = 14 * s
+    text_w = column - num_w - gap
+    line = 36 * s
+
+    kicker = "OPEN"
+    count = f"{len(open_items):02d}"
+    kicker_track = 1.8 * s
+    draw_tracked(draw, kicker, pad, pad, kicker_face, QUIET, kicker_track, anchor="lt")
+    draw_tracked(
+        draw,
+        count,
+        pad + text_width(kicker, kicker_face, kicker_track) + 12 * s,
+        pad,
+        kicker_face,
+        QUIET,
+        1.2 * s,
+        anchor="lt",
+    )
+    kicker_box = kicker_face.getbbox(kicker, anchor="lt")
+    y = pad + (kicker_box[3] - kicker_box[1]) + 16 * s
+    for index, (text, color) in enumerate(shown, start=1):
+        cy = y + line / 2
+        mark = max(2, int(round(3 * s)))
+        draw.line((pad - 14 * s, cy - 8 * s, pad - 14 * s, cy + 8 * s), fill=color, width=mark)
+        draw_tabular(draw, f"{index:02d}", pad, cy, num_face, color, anchor="lm")
+        draw.text(
+            (pad + num_w + gap, cy),
+            fit_line(text, text_face, text_w),
+            font=text_face,
+            fill=INK,
+            anchor="lm",
+        )
+        y += line
+    if extra:
+        more = f"+{extra}"
+        draw_tracked(draw, more, pad + num_w + gap, y + 4 * s, kicker_face, QUIET, 1.2 * s, anchor="lt")
+
+
 def render_clock(width, height, now, t, style=None):
     if style is None:
         style = clock_style()
     face = style.get("face") or "orbit"
     hour12 = bool(style.get("hour12", False))
     if face == "stack":
-        return render_stack(width, height, now, t, hour12)
+        image = render_stack(width, height, now, t, hour12)
+        draw_tasks(image, style.get("todos"))
+        return image
     if face == "hands":
-        return render_hands(width, height, now, t, hour12)
+        image = render_hands(width, height, now, t, hour12)
+        draw_tasks(image, style.get("todos"))
+        return image
     if face == "sweep":
-        return render_sweep(width, height, now, t, hour12)
+        image = render_sweep(width, height, now, t, hour12)
+        draw_tasks(image, style.get("todos"))
+        return image
     show_ring = True
     show_date = True
     show_day = True
@@ -719,6 +805,7 @@ def render_clock(width, height, now, t, style=None):
             if fill_to - bar_x0 > 1.5 * s:
                 draw.line((bar_x0, row_y, fill_to, row_y), fill=INK, width=bar_w)
 
+    draw_tasks(image, style.get("todos"))
     return image
 
 

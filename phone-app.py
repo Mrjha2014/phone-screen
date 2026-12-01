@@ -12,12 +12,12 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 from PIL import Image, ImageDraw
 
 import session as engine
 from session import Session
-from settings import FACES, load, save
+from settings import FACES, TASK_COLORS, load, save
 
 ROOT = Path(__file__).resolve().parent
 ICON = ROOT / "phone-screen.png"
@@ -163,6 +163,37 @@ switch slider {
 }
 switch:checked { background-color: #f4f1ea; }
 switch:checked slider { background-color: #161616; }
+label.done { color: #6a655e; }
+button.mark {
+    min-width: 15px;
+    min-height: 15px;
+    padding: 0;
+    border-radius: 99px;
+    border: 1px solid #6a655e;
+    background-color: transparent;
+    background-image: none;
+}
+button.mark.c0 { border-color: #e2b15a; }
+button.mark.c1 { border-color: #e08a6a; }
+button.mark.c2 { border-color: #8fb59a; }
+button.mark.c3 { border-color: #7eb0d4; }
+button.mark.c4 { border-color: #c4a4d4; }
+button.mark.c0.on { background-color: #e2b15a; border-color: #e2b15a; }
+button.mark.c1.on { background-color: #e08a6a; border-color: #e08a6a; }
+button.mark.c2.on { background-color: #8fb59a; border-color: #8fb59a; }
+button.mark.c3.on { background-color: #7eb0d4; border-color: #7eb0d4; }
+button.mark.c4.on { background-color: #c4a4d4; border-color: #c4a4d4; }
+button.quiet-x {
+    background-color: transparent;
+    color: #8a847c;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 8px;
+}
+button.quiet-x label { color: #8a847c; }
+button.quiet-x:hover { background-color: #1c1c1c; }
+button.quiet-x:hover label { color: #f4f1ea; }
 """
 
 
@@ -333,7 +364,7 @@ def choice_row(options, selected, on_pick):
 class ControlWindow(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Phone Screen")
-        self.set_default_size(920, 600)
+        self.set_default_size(960, 660)
         install_launcher()
         try:
             self.set_icon_from_file(str(ICON))
@@ -362,6 +393,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._mode = self.settings["mode"]
         self._idle_secs = nearest_idle(self.settings["idle_secs"])
         self._face = self.settings["face"] if self.settings["face"] in FACES else "orbit"
+        self._todos = [dict(item) for item in self.settings.get("todos") or []]
 
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         page.set_margin_start(22)
@@ -375,7 +407,10 @@ class ControlWindow(Gtk.ApplicationWindow):
         body = Gtk.Box(spacing=16)
         body.set_vexpand(True)
         page.pack_start(body, True, True, 0)
-        body.pack_start(self._build_stage(), True, True, 0)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        left.pack_start(self._build_stage(), True, True, 0)
+        left.pack_start(self._build_todos(), False, False, 0)
+        body.pack_start(left, True, True, 0)
         body.pack_start(self._build_side(), False, False, 0)
 
         page.pack_start(self._build_footer(), False, False, 0)
@@ -431,6 +466,137 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.preview.set_valign(Gtk.Align.CENTER)
         self.stage.add(self.preview)
         return self.stage
+
+    def _build_todos(self):
+        card, box = self._card()
+        head = Gtk.Box(spacing=8)
+        head.pack_start(kicker("TO DO"), False, False, 0)
+        self._todo_count = Gtk.Label(xalign=1)
+        self._todo_count.get_style_context().add_class("quiet")
+        self._todo_count.set_hexpand(True)
+        head.pack_start(self._todo_count, True, True, 0)
+        self._clear_done = Gtk.Button(label="Clear")
+        self._clear_done.get_style_context().add_class("link")
+        self._clear_done.set_no_show_all(True)
+        self._clear_done.connect("clicked", self._clear_finished)
+        head.pack_start(self._clear_done, False, False, 0)
+        box.pack_start(head, False, False, 0)
+
+        add_row = Gtk.Box(spacing=6)
+        self._todo_entry = Gtk.Entry()
+        self._todo_entry.set_placeholder_text("Add a task")
+        self._todo_entry.connect("activate", self._add_todo)
+        add = Gtk.Button(label="Add")
+        add.get_style_context().add_class("ghost")
+        add.connect("clicked", self._add_todo)
+        add_row.pack_start(self._todo_entry, True, True, 0)
+        add_row.pack_start(add, False, False, 0)
+        box.pack_start(add_row, False, False, 0)
+
+        self._todo_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(96)
+        scroll.set_max_content_height(140)
+        scroll.set_propagate_natural_height(True)
+        scroll.add(self._todo_rows)
+        box.pack_start(scroll, False, False, 0)
+        self._fill_todos()
+        return card
+
+    def _fill_todos(self):
+        for child in self._todo_rows.get_children():
+            self._todo_rows.remove(child)
+        order = sorted(range(len(self._todos)), key=lambda i: bool(self._todos[i].get("done")))
+        for index in order:
+            self._todo_rows.pack_start(self._todo_row(index, self._todos[index]), False, False, 0)
+        open_n = sum(1 for item in self._todos if not item.get("done"))
+        done_n = len(self._todos) - open_n
+        if open_n:
+            self._todo_count.set_text("1 open" if open_n == 1 else f"{open_n} open")
+        elif done_n:
+            self._todo_count.set_text("All done")
+        else:
+            self._todo_count.set_text("All clear")
+        self._clear_done.set_visible(done_n > 0)
+        self._todo_rows.show_all()
+
+    def _todo_row(self, index, item):
+        row = Gtk.Box(spacing=10)
+        row.set_margin_top(5)
+        row.set_margin_bottom(5)
+        done = bool(item.get("done"))
+        mark = Gtk.Button()
+        mark.set_relief(Gtk.ReliefStyle.NONE)
+        mark.get_style_context().add_class("mark")
+        mark.get_style_context().add_class(self._color_class(item.get("color")))
+        if done:
+            mark.get_style_context().add_class("on")
+        mark.set_valign(Gtk.Align.CENTER)
+        mark.connect("clicked", lambda _button, i=index: self._toggle_todo(i, not self._todos[i].get("done")))
+        label = Gtk.Label(label=item["text"], xalign=0)
+        label.set_hexpand(True)
+        label.set_halign(Gtk.Align.START)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        if done:
+            label.get_style_context().add_class("done")
+            attrs = Pango.AttrList()
+            attrs.insert(Pango.attr_strikethrough_new(True))
+            label.set_attributes(attrs)
+        remove = Gtk.Button(label="×")
+        remove.set_relief(Gtk.ReliefStyle.NONE)
+        remove.get_style_context().add_class("quiet-x")
+        remove.set_valign(Gtk.Align.CENTER)
+        remove.connect("clicked", lambda *_args, i=index: self._remove_todo(i))
+        row.pack_start(mark, False, False, 0)
+        row.pack_start(label, True, True, 0)
+        row.pack_start(remove, False, False, 0)
+        return row
+
+    def _add_todo(self, *_args):
+        text = " ".join(self._todo_entry.get_text().split())
+        if not text:
+            return
+        self._todos.append({"text": text[:120], "done": False, "color": self._next_color()})
+        self._todo_entry.set_text("")
+        self._fill_todos()
+        self.persist()
+        self._draw_preview()
+
+    def _toggle_todo(self, index, done):
+        if not 0 <= index < len(self._todos):
+            return
+        self._todos[index]["done"] = bool(done)
+        self._fill_todos()
+        self.persist()
+        self._draw_preview()
+
+    def _remove_todo(self, index):
+        if not 0 <= index < len(self._todos):
+            return
+        del self._todos[index]
+        self._fill_todos()
+        self.persist()
+        self._draw_preview()
+
+    def _color_class(self, color):
+        try:
+            return f"c{TASK_COLORS.index(str(color or '').lower())}"
+        except ValueError:
+            return "c0"
+
+    def _next_color(self):
+        used = {str(item.get("color") or "").lower() for item in self._todos}
+        for color in TASK_COLORS:
+            if color not in used:
+                return color
+        return TASK_COLORS[len(self._todos) % len(TASK_COLORS)]
+
+    def _clear_finished(self, *_args):
+        self._todos = [item for item in self._todos if not item.get("done")]
+        self._fill_todos()
+        self.persist()
+        self._draw_preview()
 
     def _build_side(self):
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -702,6 +868,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             "autostart": self.autostart.get_active(),
             "hour12": self.hour12.get_active(),
             "face": self._face,
+            "todos": [dict(item) for item in self._todos],
         }
 
     def _style(self):
@@ -709,6 +876,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         return {
             "face": data["face"],
             "hour12": data["hour12"],
+            "todos": data["todos"],
         }
 
     def persist(self):

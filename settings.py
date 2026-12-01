@@ -3,6 +3,34 @@
 import json
 from pathlib import Path
 
+TASK_COLORS = ("#e2b15a", "#e08a6a", "#8fb59a", "#7eb0d4", "#c4a4d4")
+
+
+def task_color(value, index):
+    if isinstance(value, str) and value.lower() in TASK_COLORS:
+        return value.lower()
+    return TASK_COLORS[index % len(TASK_COLORS)]
+
+
+def normalize_todos(raw):
+    items = []
+    if not isinstance(raw, list):
+        return items
+    for item in raw[:40]:
+        color = None
+        if isinstance(item, str):
+            text, done = item, False
+        elif isinstance(item, dict):
+            text, done = item.get("text"), bool(item.get("done"))
+            color = item.get("color")
+        else:
+            continue
+        text = " ".join(str(text or "").split())
+        if not text:
+            continue
+        items.append({"text": text[:120], "done": done, "color": task_color(color, len(items))})
+    return items
+
 DIR = Path.home() / ".config" / "phone-screen"
 PATH = DIR / "settings.json"
 
@@ -22,6 +50,7 @@ DEFAULTS = {
     "show_ring": True,
     "show_date": True,
     "show_day": True,
+    "todos": [],
 }
 
 _style_cache = None
@@ -52,6 +81,7 @@ def load():
         data[key] = bool(data.get(key))
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
     data["password"] = str(data.get("password") or "")
+    data["todos"] = normalize_todos(data.get("todos"))
     return data
 
 
@@ -91,6 +121,7 @@ def load_from(raw):
         data[key] = bool(data.get(key))
     data["resolution"] = str(data.get("resolution") or DEFAULTS["resolution"])
     data["password"] = str(data.get("password") or "")
+    data["todos"] = normalize_todos(data.get("todos"))
     return data
 
 
@@ -106,6 +137,7 @@ def clock_style():
         _style_cache = {
             "face": data["face"],
             "hour12": data["hour12"],
+            "todos": data["todos"],
         }
         _style_mtime = mtime
     return _style_cache
