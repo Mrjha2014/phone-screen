@@ -1540,9 +1540,11 @@ def _drift(t, width, speed, phase, size):
 
 def _stars(draw, width, height, t, scale):
     picker = random.Random(11)
+    slide_x = drift(t + 20, max(width, 1))
+    slide_y = drift(t * 0.73 + 30, max(height * 0.4, 1))
     for index in range(28):
-        x = picker.randrange(max(width, 1))
-        y = picker.randrange(max(int(height * 0.8), 1))
+        x = (picker.randrange(max(width, 1)) + slide_x) % max(width, 1)
+        y = (picker.randrange(max(int(height * 0.8), 1)) + slide_y) % max(int(height * 0.8), 1)
         size = 0.7 + (index % 5) * 0.4
         twinkle = 0.4 + 0.6 * (0.5 + 0.5 * math.sin(t * (1.1 + (index % 4) * 0.25) + index))
         alpha = int(70 + 170 * twinkle)
@@ -1571,7 +1573,7 @@ def _rain(draw, width, height, t, scale, heavy=False):
         depth = index % 3
         length = (12 + depth * 11) * scale * (1.35 if heavy else 1)
         speed = (1.15 if heavy else 0.85) + depth * 0.28
-        x = (index * 97 + 19) % max(width, 1)
+        x = (index * 97 + 19 + drift(t + 15, max(width, 1))) % max(width, 1)
         y = -length + ((t * speed + (index * 0.173) % 1) % 1) * (height + length)
         slant = length * (0.28 if heavy else 0.16)
         alpha = 70 + depth * 55
@@ -1586,7 +1588,7 @@ def _snow(draw, width, height, t, scale):
         phase = (index * 0.217) % 1
         y = ((t * (0.08 + depth * 0.035) + phase) % 1) * height
         sway = math.sin(t * 0.7 + index) * (8 + depth * 4) * scale
-        x = (index * 61 + sway) % max(width, 1)
+        x = (index * 61 + sway + drift(t + 12, max(width, 1))) % max(width, 1)
         radius = max(0.8, (1.1 + depth * 0.9) * scale * 0.55)
         draw.ellipse(
             (x - radius, y - radius, x + radius, y + radius),
@@ -1599,7 +1601,7 @@ def _mist(image, t, scale):
     layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     for index in range(8):
-        y = (index + 0.35) * height / 8 + math.sin(t * 0.22 + index) * 10 * scale
+        y = (index + 0.35) * height / 8 + math.sin(t * 0.22 + index) * 10 * scale + drift(t * 0.73 + 6, height * 0.16)
         thick = height * (0.07 + (index % 3) * 0.012)
         shift = math.sin(t * 0.16 + index * 0.8) * 28 * scale
         draw.rectangle((shift, y, width + shift, y + thick), fill=(206, 210, 212, 28 + (index % 4) * 10))
@@ -1608,7 +1610,7 @@ def _mist(image, t, scale):
 
 def _gusts(draw, width, height, t, scale):
     for index in range(11):
-        y = (index + 0.5) * height / 11 + math.sin(t * 0.6 + index) * 5 * scale
+        y = (index + 0.5) * height / 11 + math.sin(t * 0.6 + index) * 5 * scale + drift(t * 0.73 + 7, height * 0.08)
         span = (80 + (index % 4) * 55) * scale
         x = ((t * (46 + index * 12) + index * 150) % (width + span)) - span
         alpha = 60 + (index % 3) * 35
@@ -1659,27 +1661,30 @@ def paint_weather(image, t):
     top, bottom = skies.get(kind, skies["wait"])
     _sky(draw, width, height, top, bottom)
     if kind == "sun":
-        cx, cy = width * 0.68, height * 0.3
         radius = max(18, height * 0.11)
+        cx = radius * 2.4 + drift(t + 90, max(width - radius * 4.8, 1))
+        cy = radius * 2.2 + drift(t * 0.73 + 60, max(height * 0.7 - radius * 2.2, 1))
         _rays(draw, cx, cy, radius * 1.25, radius * 2.5, t, (255, 196, 110, 180), max(2, int(round(2 * scale))))
         _soft_disc(image, cx, cy, radius * 2.1, (255, 170, 70), peak=90)
         _soft_disc(image, cx, cy, radius, (255, 214, 140), peak=255)
     elif kind == "moon":
         _stars(draw, width, height, t, scale)
-        cx, cy = width * 0.7, height * 0.28
         radius = max(16, height * 0.1)
+        cx = radius * 2.6 + drift(t + 70, max(width - radius * 5.2, 1))
+        cy = radius * 2.4 + drift(t * 0.73 + 40, max(height * 0.62 - radius * 2.4, 1))
         _soft_disc(image, cx, cy, radius * 2.4, (150, 170, 210), peak=56)
         _crescent(image, cx, cy, radius)
     elif kind == "fair":
-        cx, cy = width * 0.74, height * 0.26
         radius = max(14, height * 0.08)
+        cx = radius * 2.2 + drift(t + 50, max(width - radius * 4.4, 1))
+        cy = radius * 2 + drift(t * 0.73 + 25, max(height * 0.45 - radius * 2, 1))
         _rays(draw, cx, cy, radius * 1.2, radius * 2.1, t, (255, 196, 120, 150), max(2, int(round(1.6 * scale))))
         _soft_disc(image, cx, cy, radius, (255, 206, 130), peak=255)
-        _cloud(image, _drift(t, width, 18 * scale, 40, 90 * scale), height * 0.62, 78 * scale, (214, 206, 196), 200)
+        _cloud(image, _drift(t, width, 18 * scale, 40, 90 * scale), height * 0.55 + drift(t * 0.73 + 8, height * 0.16), 78 * scale, (214, 206, 196), 200)
     elif kind == "cloud":
-        _cloud(image, _drift(t, width, 14 * scale, 0, 110 * scale), height * 0.28, 100 * scale, (186, 194, 204), 210)
-        _cloud(image, _drift(t, width, 22 * scale, 280, 80 * scale), height * 0.52, 72 * scale, (150, 160, 172), 170)
-        _cloud(image, _drift(t, width, 10 * scale, 520, 130 * scale), height * 0.74, 120 * scale, (120, 130, 142), 140)
+        _cloud(image, _drift(t, width, 14 * scale, 0, 110 * scale), height * 0.22 + drift(t * 0.73 + 4, height * 0.12), 100 * scale, (186, 194, 204), 210)
+        _cloud(image, _drift(t, width, 22 * scale, 280, 80 * scale), height * 0.46 + drift(t * 0.73 + 14, height * 0.12), 72 * scale, (150, 160, 172), 170)
+        _cloud(image, _drift(t, width, 10 * scale, 520, 130 * scale), height * 0.68 + drift(t * 0.73 + 22, height * 0.12), 120 * scale, (120, 130, 142), 140)
     elif kind == "fog":
         _mist(image, t, scale)
     elif kind == "drizzle":
@@ -1689,7 +1694,7 @@ def paint_weather(image, t):
     elif kind == "snow":
         _snow(draw, width, height, t, scale)
     elif kind == "storm":
-        _cloud(image, _drift(t, width, 12 * scale, 30, 140 * scale), height * 0.2, 130 * scale, (28, 34, 48), 220)
+        _cloud(image, _drift(t, width, 12 * scale, 30, 140 * scale), height * 0.12 + drift(t * 0.73 + 9, height * 0.16), 130 * scale, (28, 34, 48), 220)
         _rain(draw, width, height, t, scale, heavy=True)
         beat = t % 3.6
         if beat < 0.38:
@@ -1697,7 +1702,7 @@ def paint_weather(image, t):
                 flash = Image.new("RGBA", image.size, (0, 0, 0, 0))
                 ImageDraw.Draw(flash).rectangle((0, 0, width, height), fill=(198, 214, 245, 48))
                 image.alpha_composite(flash)
-            anchor = width * (0.36 if beat < 0.2 else 0.64)
+            anchor = width * 0.15 + drift(t + (4 if beat < 0.2 else 16), max(width * 0.7, 1))
             thick = max(2, int(round(4 * scale)))
             _bolt(draw, anchor, height, scale, (150, 186, 255, 255), thick + 2)
             _bolt(draw, anchor, height, scale, (255, 255, 255, 255), max(1, thick - 1))

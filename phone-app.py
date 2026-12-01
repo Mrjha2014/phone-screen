@@ -1389,7 +1389,6 @@ class ControlWindow(Gtk.ApplicationWindow):
                 int(style["point_secs"]),
                 style["theme"],
                 self.clock.weather_stamp() if style["theme"] == "weather" else None,
-                int(time.monotonic() * 4) if style["theme"] == "weather" else None,
             )
             size = self._preview_size
             size_changed = (
@@ -1399,13 +1398,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             )
             if not size_changed and style_key == self._preview_style:
                 return
-            frame = self.clock.render_clock(
-                width,
-                height,
-                now,
-                time.monotonic(),
-                style,
-            )
+            frame = self.clock.render_clock(width, height, now, 0, style)
             pixbuf, hold = self.clock.pil_to_pixbuf(frame)
             self.preview.set_from_pixbuf(pixbuf)
             self._hold = (pixbuf, hold)
