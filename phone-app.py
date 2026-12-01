@@ -2,8 +2,10 @@
 """Desktop control for the phone display, its idle behavior, and the clock."""
 
 import importlib.util
+import os
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -13,6 +15,9 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+from dasbus.connection import SessionMessageBus
+from dasbus.server.interface import dbus_interface, dbus_signal, returns_multiple_arguments
+from dasbus.typing import Bool, Byte, Int, List, ObjPath, Str, Structure, Tuple, UInt32, Variant
 from PIL import Image, ImageDraw
 
 import session as engine
@@ -373,10 +378,181 @@ def choice_row(options, selected, on_pick):
     return row, buttons, choose
 
 
+def tray_pixmaps(path):
+    """ARGB icons for the system tray, at the sizes Plasma asks for."""
+    icons = []
+    for size in (22, 44):
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), size, size)
+        if not pixbuf.get_has_alpha():
+            pixbuf = pixbuf.add_alpha(False, 0, 0, 0)
+        width, height = pixbuf.get_width(), pixbuf.get_height()
+        stride = pixbuf.get_rowstride()
+        raw = pixbuf.get_pixels()
+        argb = []
+        for y in range(height):
+            row = y * stride
+            for x in range(width):
+                i = row + x * 4
+                red, green, blue, alpha = raw[i], raw[i + 1], raw[i + 2], raw[i + 3]
+                argb.extend((alpha, red, green, blue))
+        icons.append((width, height, argb))
+    return icons
+
+
+class PhoneTray:
+    """Status icon shown the whole time this app is running."""
+
+    ENTRIES = (
+        (1, "Open"),
+        (2, "Start display"),
+        (3, "Stop display"),
+        (4, "Quit"),
+    )
+
+    def __init__(self, window):
+        self.window = window
+        self.detail = "Phone Screen"
+        self.icons = tray_pixmaps(ICON)
+        self.bus = SessionMessageBus()
+        self.item = TrayItem(self)
+        self.menu = TrayMenu(self)
+        self.bus.publish_object("/StatusNotifierItem", self.item)
+        self.bus.publish_object("/StatusNotifierItem/menu", self.menu)
+        service = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self.bus.register_service(service)
+        watcher = self.bus.get_proxy("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+        watcher.RegisterStatusNotifierItem(service)
+        self.item.NewIcon.emit()
+        self.item.NewStatus.emit()
+
+    def open_window(self):
+        self.window.show()
+        self.window.deiconify()
+        self.window.present()
+
+    def set_detail(self, text):
+        text = str(text or "Phone Screen")
+        if text == self.detail:
+            return
+        self.detail = text
+        self.item.NewToolTip.emit()
+
+    def activate(self, item_id):
+        if item_id == 1:
+            self.open_window()
+        elif item_id == 2:
+            self.window._start()
+        elif item_id == 3:
+            self.window.session.stop()
+        elif item_id == 4:
+            self.window._quit()
+
+    def layout(self):
+        children = []
+        for item_id, label in self.ENTRIES:
+            props = {"label": Variant("s", label), "enabled": Variant("b", True)}
+            children.append(Variant("(ia{sv}av)", (item_id, props, [])))
+        return 1, (0, {"children-display": Variant("s", "submenu")}, children)
+
+
+@dbus_interface("org.kde.StatusNotifierItem")
+class TrayItem:
+    def __init__(self, tray):
+        self.tray = tray
+
+    def Activate(self, x: Int, y: Int) -> None:
+        GLib.idle_add(self.tray.open_window)
+
+    def SecondaryActivate(self, x: Int, y: Int) -> None:
+        GLib.idle_add(self.tray.open_window)
+
+    def ContextMenu(self, x: Int, y: Int) -> None:
+        return None
+
+    def Scroll(self, delta: Int, orientation: Str) -> None:
+        return None
+
+    @dbus_signal
+    def NewIcon(self):
+        pass
+
+    @dbus_signal
+    def NewToolTip(self):
+        pass
+
+    @dbus_signal
+    def NewStatus(self):
+        pass
+
+    @property
+    def Category(self) -> Str:
+        return "ApplicationStatus"
+
+    @property
+    def Id(self) -> Str:
+        return "phone-screen"
+
+    @property
+    def Title(self) -> Str:
+        return "Phone Screen"
+
+    @property
+    def Status(self) -> Str:
+        return "Active"
+
+    @property
+    def IconName(self) -> Str:
+        return ""
+
+    @property
+    def IconPixmap(self) -> List[Tuple[Int, Int, List[Byte]]]:
+        return self.tray.icons
+
+    @property
+    def ToolTip(self) -> Tuple[Str, List[Tuple[Int, Int, List[Byte]]], Str, Str]:
+        return ("", [], "Phone Screen", self.tray.detail)
+
+    @property
+    def Menu(self) -> ObjPath:
+        return ObjPath("/StatusNotifierItem/menu")
+
+    @property
+    def ItemIsMenu(self) -> Bool:
+        return False
+
+
+@dbus_interface("com.canonical.dbusmenu")
+class TrayMenu:
+    def __init__(self, tray):
+        self.tray = tray
+
+    @returns_multiple_arguments
+    def GetLayout(self, parentId: Int, recursionDepth: Int, propertyNames: List[Str]) -> Tuple[UInt32, Tuple[Int, Structure, List[Variant]]]:
+        return self.tray.layout()
+
+    def GetGroupProperties(self, ids: List[Int], propertyNames: List[Str]) -> List[Tuple[Int, Structure]]:
+        return []
+
+    def Event(self, id: Int, eventId: Str, data: Variant, timestamp: UInt32) -> None:
+        if eventId == "clicked":
+            GLib.idle_add(self.tray.activate, int(id))
+
+    def AboutToShow(self, id: Int) -> Bool:
+        return False
+
+    @property
+    def Version(self) -> UInt32:
+        return 3
+
+    @property
+    def Status(self) -> Str:
+        return "normal"
+
+
 class ControlWindow(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Phone Screen")
-        self.set_default_size(960, 660)
+        self.set_resizable(True)
         install_launcher()
         try:
             self.set_icon_from_file(str(ICON))
@@ -395,6 +571,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.clock = load_clock()
         self.session = Session(self._on_session)
         self.session.configure(self.settings)
+        self._size_ready = False
+        self._size_timer = 0
+        self._prepare_window_size()
         self._loading = True
         self._hold = None
         self._bright_hold = 0
@@ -417,8 +596,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         page.set_margin_end(22)
         page.set_margin_top(18)
         page.set_margin_bottom(16)
-        self.add(page)
-
         page.pack_start(self._build_header(), False, False, 0)
 
         body = Gtk.Box(spacing=16)
@@ -429,11 +606,20 @@ class ControlWindow(Gtk.ApplicationWindow):
 
         page.pack_start(self._build_footer(), False, False, 0)
 
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_width(False)
+        scroll.set_propagate_natural_height(False)
+        scroll.add(page)
+        self.add(scroll)
+
         install_autostart(self.settings["autostart"])
+        self.tray = None
         self._draw_preview()
         self._paint()
         self.connect("delete-event", self._on_close)
         self.connect("map-event", lambda *_: self._place_on_desk())
+        self.connect("size-allocate", self._on_window_size)
         self._tray()
         GLib.timeout_add(250, self._pulse)
         self.show_all()
@@ -927,8 +1113,43 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._place_on_desk()
         self._loading = False
         self._draw_preview()
-        if self.settings.get("phone_lock"):
+        if self.settings["phone_lock"]:
             self.session.set_phone_lock(True)
+        self._size_ready = True
+        self._on_window_size()
+        return False
+
+    def _prepare_window_size(self):
+        width = self.settings.get("window_width")
+        height = self.settings.get("window_height")
+        if not width or not height:
+            width, height = 960, 660
+            self.settings = save({"window_width": width, "window_height": height})
+            self.session.configure(self.settings)
+        self._saved_size = (int(width), int(height))
+        self.set_default_size(*self._saved_size)
+        geometry = Gdk.Geometry()
+        geometry.min_width = 640
+        geometry.min_height = 420
+        self.set_geometry_hints(None, geometry, Gdk.WindowHints.MIN_SIZE)
+
+    def _on_window_size(self, *_args):
+        if not self._size_ready:
+            return False
+        width, height = self.get_size()
+        if width < 200 or height < 200 or (width, height) == self._saved_size:
+            return False
+        self._saved_size = (width, height)
+        if self._size_timer:
+            GLib.source_remove(self._size_timer)
+        self._size_timer = GLib.timeout_add(400, self._save_window_size)
+        return False
+
+    def _save_window_size(self):
+        self._size_timer = 0
+        width, height = self._saved_size
+        self.settings = save({"window_width": width, "window_height": height})
+        self.session.configure(self.settings)
         return False
 
     def _place_on_desk(self, *_args):
@@ -956,26 +1177,10 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _tray(self):
         self.tray = None
         try:
-            self.tray = Gtk.StatusIcon.new_from_file(str(ICON))
-            self.tray.set_tooltip_text("Phone Screen")
-            self.tray.connect("activate", lambda *_: self.present())
-            self.tray.connect("popup-menu", self._tray_menu)
+            self.tray = PhoneTray(self)
         except Exception:
+            traceback.print_exc()
             self.tray = None
-
-    def _tray_menu(self, icon, button, when):
-        menu = Gtk.Menu()
-        for label, handler in (
-            ("Open", lambda *_: self.present()),
-            ("Start display", lambda *_: self._start()),
-            ("Stop display", lambda *_: self.session.stop()),
-            ("Quit", lambda *_: self._quit()),
-        ):
-            item = Gtk.MenuItem(label=label)
-            item.connect("activate", handler)
-            menu.append(item)
-        menu.show_all()
-        menu.popup(None, None, icon.position_menu, icon, button, when)
 
     def _on_close(self, *_args):
         self.hide()
@@ -1145,6 +1350,8 @@ class ControlWindow(Gtk.ApplicationWindow):
             "error": "Problem",
         }
         self.state_label.set_text(titles.get(state, state))
+        if self.tray is not None:
+            self.tray.set_detail(self.state_label.get_text())
         if state == "error":
             self._set_dot("bad")
         elif state in ("running", "starting") or self._external:

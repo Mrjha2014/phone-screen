@@ -173,5 +173,7 @@
       "id": "90",
       "label": "90%"
     }
-  ]
+  ],
+  "window_width": 960,
+  "window_height": 660
 }
