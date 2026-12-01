@@ -28,168 +28,7 @@ ROOT = Path(__file__).resolve().parent
 ICON = ROOT / "phone-screen.png"
 APP_DESKTOP = Path.home() / ".local" / "share" / "applications" / "phone-screen.desktop"
 AUTOSTART_DESKTOP = Path.home() / ".config" / "autostart" / "phone-screen.desktop"
-
-CSS = b"""
-window {
-    background-color: #0c0c0c;
-    color: #f4f1ea;
-    font-family: "Ubuntu Sans", "Cantarell", sans-serif;
-}
-label { color: #f4f1ea; }
-label.quiet { color: #8a847c; }
-label.faint { color: #5e5a55; font-size: 11px; }
-label.display { font-size: 26px; }
-label.status { font-size: 14px; }
-label.detail { color: #8a847c; font-size: 13px; }
-label.live { color: #f4f1ea; }
-label.bad { color: #e7b1a4; }
-label.dot { font-size: 9px; }
-label.dot.live { color: #e7d3b0; }
-label.dot.bad { color: #e7b1a4; }
-label.dot.off { color: #5e5a55; }
-
-.card {
-    background-color: #141414;
-    border-radius: 18px;
-}
-.stage {
-    background-color: #000000;
-    border-radius: 20px;
-}
-scrolledwindow, viewport {
-    background-color: transparent;
-    border: none;
-}
-
-button {
-    background-image: none;
-    box-shadow: none;
-    outline: none;
-    border: none;
-    min-height: 0;
-}
-button:focus { outline: none; box-shadow: none; }
-button.primary {
-    background-color: #f4f1ea;
-    color: #141414;
-    border-radius: 999px;
-    padding: 10px 22px;
-    font-weight: 600;
-}
-button.primary:hover { background-color: #ffffff; }
-button.stop {
-    background-color: transparent;
-    color: #f4f1ea;
-    border: 1px solid #3a3835;
-    border-radius: 999px;
-    padding: 10px 22px;
-}
-button.stop:hover { background-color: #1a1a1a; }
-button.ghost {
-    background-color: #1c1c1c;
-    color: #f4f1ea;
-    border-radius: 999px;
-    padding: 7px 14px;
-}
-button.ghost:hover { background-color: #262626; }
-button.link {
-    background-color: transparent;
-    color: #8a847c;
-    padding: 4px 8px;
-    border-radius: 8px;
-}
-button.link:hover { color: #f4f1ea; background-color: #1a1a1a; }
-button.chip {
-    background-color: transparent;
-    color: #a39e96;
-    border: 1px solid #2c2a28;
-    border-radius: 999px;
-    padding: 5px 12px;
-}
-button.chip label { color: #c8c2b8; }
-button.chip:hover { border-color: #6a655e; }
-button.chip:hover label { color: #f4f1ea; }
-button.chip.on {
-    background-color: #f4f1ea;
-    color: #161616;
-    border-color: #f4f1ea;
-}
-button.chip.on label { color: #161616; }
-button.chip:disabled { color: #4a4744; border-color: #222; }
-button:disabled { color: #6a655e; }
-
-entry {
-    background-color: #0e0e0e;
-    color: #f4f1ea;
-    border: 1px solid #2c2a28;
-    border-radius: 10px;
-    padding: 6px 10px;
-    box-shadow: none;
-    min-height: 0;
-    caret-color: #f4f1ea;
-}
-entry:focus { border-color: #8a847c; }
-entry:disabled { color: #5e5a55; }
-
-scale { color: #f4f1ea; }
-scale trough {
-    background-color: #2a2826;
-    background-image: none;
-    border: none;
-    min-height: 3px;
-    border-radius: 99px;
-}
-scale trough highlight,
-scale highlight {
-    background-color: #f4f1ea;
-    background-image: none;
-    border: none;
-}
-scale slider {
-    background-color: #f4f1ea;
-    background-image: none;
-    border: none;
-    min-width: 12px;
-    min-height: 12px;
-    border-radius: 99px;
-}
-switch {
-    background-color: #2a2826;
-    border: none;
-    border-radius: 99px;
-    min-width: 36px;
-    min-height: 20px;
-}
-switch slider {
-    background-color: #c8c2b8;
-    border-radius: 99px;
-    min-width: 14px;
-    min-height: 14px;
-}
-switch:checked { background-color: #f4f1ea; }
-switch:checked slider { background-color: #161616; }
-label.done { color: #6a655e; }
-button.mark {
-    min-width: 15px;
-    min-height: 15px;
-    padding: 0;
-    border-radius: 99px;
-    border: 1px solid #6a655e;
-    background-color: transparent;
-    background-image: none;
-}
-button.quiet-x {
-    background-color: transparent;
-    color: #8a847c;
-    min-width: 22px;
-    min-height: 22px;
-    padding: 0;
-    border-radius: 8px;
-}
-button.quiet-x label { color: #8a847c; }
-button.quiet-x:hover { background-color: #1c1c1c; }
-button.quiet-x:hover label { color: #f4f1ea; }
-"""
+STYLE = ROOT / "phone-screen.css"
 
 
 def load_clock():
@@ -577,7 +416,7 @@ class ControlWindow(Gtk.ApplicationWindow):
 
         self.settings = load()
         css = Gtk.CssProvider()
-        css.load_from_data(CSS + color_css(self.settings["task_colors"]))
+        css.load_from_data(STYLE.read_bytes() + color_css(self.settings["task_colors"]))
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(),
             css,
@@ -608,28 +447,26 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._face = self.settings["face"]
         self._todos = [dict(item) for item in self.settings["todos"]]
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        page.set_margin_start(22)
-        page.set_margin_end(22)
-        page.set_margin_top(12)
-        page.set_margin_bottom(10)
-        page.pack_start(self._build_header(), False, False, 0)
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        shell.set_margin_start(16)
+        shell.set_margin_end(16)
+        shell.set_margin_top(12)
+        shell.set_margin_bottom(12)
+        shell.pack_start(self._build_header(), False, False, 0)
+        shell.pack_start(self._build_nav(), False, False, 0)
 
-        body = Gtk.Box(spacing=16)
-        body.set_vexpand(True)
-        page.pack_start(body, True, True, 0)
-        body.pack_start(self._build_left(), True, True, 0)
-        body.pack_start(self._build_side(), False, False, 0)
-
-        page.pack_start(self._build_footer(), False, False, 0)
-
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_overlay_scrolling(False)
-        scroll.set_propagate_natural_width(False)
-        scroll.set_propagate_natural_height(False)
-        scroll.add(page)
-        self.add(scroll)
+        self.stack = Gtk.Stack()
+        self.stack.set_hexpand(True)
+        self.stack.set_vexpand(True)
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(120)
+        self.stack.add_named(self._build_screen_view(), "screen")
+        self.stack.add_named(self._build_phone_view(), "phone")
+        self.stack.add_named(self._build_clock_view(), "clock")
+        self.stack.add_named(self._build_setup_view(), "setup")
+        shell.pack_start(self.stack, True, True, 0)
+        self._show_view("screen")
+        self.add(shell)
 
         install_autostart(self.settings["autostart"])
         self.tray = None
@@ -660,18 +497,51 @@ class ControlWindow(Gtk.ApplicationWindow):
         status.pack_start(self.dot, False, False, 0)
         status.pack_start(self.state_label, False, False, 0)
         titles.pack_start(status, False, False, 0)
-        facts = self._build_phone_facts()
-        facts.set_margin_top(8)
-        titles.pack_start(facts, False, False, 0)
         header.pack_start(titles, True, True, 0)
 
         self.primary = Gtk.Button(label="Start")
         self.primary.get_style_context().add_class("primary")
-        self.primary.set_size_request(132, 40)
         self.primary.set_valign(Gtk.Align.CENTER)
         self.primary.connect("clicked", self._on_primary)
         header.pack_start(self.primary, False, False, 0)
         return header
+
+    def _build_nav(self):
+        row = Gtk.Box(spacing=4)
+        self._nav_buttons = {}
+        for name, title in (
+            ("screen", "Screen"),
+            ("phone", "Phone"),
+            ("clock", "Clock"),
+            ("setup", "Setup"),
+        ):
+            button = Gtk.Button(label=title)
+            button.set_relief(Gtk.ReliefStyle.NONE)
+            button.get_style_context().add_class("nav")
+            button.connect("clicked", lambda _button, key=name: self._show_view(key))
+            self._nav_buttons[name] = button
+            row.pack_start(button, False, False, 0)
+        return row
+
+    def _show_view(self, name):
+        self.stack.set_visible_child_name(name)
+        for key, button in self._nav_buttons.items():
+            context = button.get_style_context()
+            if key == name:
+                context.add_class("on")
+            else:
+                context.remove_class("on")
+
+    def _build_screen_view(self):
+        page = Gtk.Box(spacing=10)
+        page.pack_start(self._build_stage(), True, True, 0)
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        side.set_size_request(320, -1)
+        side.set_valign(Gtk.Align.START)
+        side.pack_start(self._build_brightness(), False, False, 0)
+        side.pack_start(self._build_idle(), False, False, 0)
+        page.pack_start(side, False, False, 0)
+        return page
 
     def _fact(self, caption):
         box = Gtk.Box(spacing=8)
@@ -683,62 +553,51 @@ class ControlWindow(Gtk.ApplicationWindow):
         box.pack_start(value, False, False, 0)
         return box, value
 
-    def _build_phone_facts(self):
-        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        info = Gtk.Box(spacing=22)
-        battery, self._battery_label = self._fact("BATTERY")
+    def _labeled_row(self, title, options, selected, on_pick):
+        row = Gtk.Box(spacing=8)
+        name = kicker(title)
+        name.set_size_request(108, -1)
+        name.set_valign(Gtk.Align.CENTER)
+        chips, buttons, _choose = choice_row(options, selected, on_pick)
+        row.pack_start(name, False, False, 0)
+        row.pack_start(chips, False, False, 0)
+        return row, buttons
+
+    def _build_phone_view(self):
+        card, box = self._card()
+        battery, self._battery_label = self._fact("Battery")
         sim, self._sim_label = self._fact("SIM")
-        info.pack_start(battery, False, False, 0)
-        info.pack_start(sim, False, False, 0)
-        column.pack_start(info, False, False, 0)
+        facts = Gtk.Box(spacing=18)
+        facts.pack_start(battery, False, False, 0)
+        facts.pack_start(sim, False, False, 0)
+        box.pack_start(facts, False, False, 0)
 
-        controls = Gtk.Box(spacing=8)
-        sound_name = kicker("SOUND")
-        sound_name.set_valign(Gtk.Align.CENTER)
-        controls.pack_start(sound_name, False, False, 0)
-        sound_row, self._sound_chips, _choose_sound = choice_row(
-            self._labeled("sounds"),
-            None,
-            self._pick_sound,
-        )
-        controls.pack_start(sound_row, False, False, 0)
-        gap = Gtk.Box()
-        gap.set_size_request(12, -1)
-        controls.pack_start(gap, False, False, 0)
-        dnd_name = kicker("DND")
-        dnd_name.set_valign(Gtk.Align.CENTER)
-        controls.pack_start(dnd_name, False, False, 0)
-        dnd_row, self._dnd_chips, _choose_dnd = choice_row(
-            self._labeled("dnd"),
-            None,
-            self._pick_dnd,
-        )
-        controls.pack_start(dnd_row, False, False, 0)
-        column.pack_start(controls, False, False, 0)
-
-        charge = Gtk.Box(spacing=8)
-        limit_name = kicker("LIMIT")
-        limit_name.set_valign(Gtk.Align.CENTER)
-        charge.pack_start(limit_name, False, False, 0)
-        limit_row, self._limit_chips, _choose_limit = choice_row(
+        sound, self._sound_chips = self._labeled_row("Sound", self._labeled("sounds"), None, self._pick_sound)
+        quiet, self._dnd_chips = self._labeled_row("Quiet", self._labeled("dnd"), None, self._pick_dnd)
+        limit, self._limit_chips = self._labeled_row(
+            "Charge",
             self._labeled("charge_limits"),
             "0",
             self._pick_limit,
         )
-        charge.pack_start(limit_row, False, False, 0)
-        gap = Gtk.Box()
-        gap.set_size_request(12, -1)
-        charge.pack_start(gap, False, False, 0)
-        lock_name = kicker("LOCK")
-        lock_name.set_valign(Gtk.Align.CENTER)
-        charge.pack_start(lock_name, False, False, 0)
+        box.pack_start(sound, False, False, 0)
+        box.pack_start(quiet, False, False, 0)
+        box.pack_start(limit, False, False, 0)
+
+        row = Gtk.Box(spacing=8)
+        name = Gtk.Label(label="Keep the phone on this screen", xalign=0)
+        name.set_hexpand(True)
         self.phone_lock = Gtk.Switch()
         self.phone_lock.set_active(bool(self.settings.get("phone_lock")))
         self.phone_lock.set_valign(Gtk.Align.CENTER)
         self.phone_lock.connect("notify::active", self._on_phone_lock)
-        charge.pack_start(self.phone_lock, False, False, 0)
-        column.pack_start(charge, False, False, 0)
-        return column
+        row.pack_start(name, True, True, 0)
+        row.pack_start(self.phone_lock, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.set_valign(Gtk.Align.START)
+        page.pack_start(card, False, False, 0)
+        return page
 
     def _show_profile(self, ringer, zen):
         for chip in self._sound_chips:
@@ -774,16 +633,11 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._phone_hold = time.monotonic() + 1.6
         self.session.set_charge_limit(int(value))
 
-    def _build_left(self):
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        left.pack_start(self._build_stage(), True, True, 0)
-        left.pack_start(self._build_idle(), False, False, 0)
-        return left
-
     def _build_stage(self):
         self.stage = Gtk.EventBox()
         self.stage.get_style_context().add_class("stage")
-        self.stage.set_size_request(420, 80)
+        self.stage.set_size_request(360, 180)
+        self.stage.set_vexpand(True)
         self.preview = PreviewImage()
         self.preview.set_hexpand(True)
         self.preview.set_vexpand(True)
@@ -793,7 +647,7 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_todos(self):
         card, box = self._card()
         head = Gtk.Box(spacing=8)
-        head.pack_start(kicker("TO DO"), False, False, 0)
+        head.pack_start(kicker("Tasks"), False, False, 0)
         self._todo_count = Gtk.Label(xalign=1)
         self._todo_count.get_style_context().add_class("quiet")
         self._todo_count.set_hexpand(True)
@@ -826,9 +680,13 @@ class ControlWindow(Gtk.ApplicationWindow):
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        scroll.set_propagate_natural_height(True)
         scroll.set_min_content_height(0)
+        scroll.set_max_content_height(220)
         scroll.add(self._todo_rows)
-        box.pack_start(scroll, True, True, 0)
+        scroll.set_no_show_all(True)
+        box.pack_start(scroll, False, False, 0)
+        self._todo_scroll = scroll
         self._fill_todos()
         return card
 
@@ -847,6 +705,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         else:
             self._todo_count.set_text("")
         self._clear_done.set_visible(done_n > 0)
+        self._todo_scroll.set_visible(bool(self._todos))
         self._todo_rows.show_all()
 
     def _todo_row(self, index, item):
@@ -930,7 +789,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         groups = {}
         for item in self.settings["faces"]:
             groups.setdefault(str(item["group"]), []).append((str(item["label"]), str(item["id"])))
-        return tuple((name.upper(), rows) for name, rows in groups.items())
+        return tuple((name[:1].upper() + name[1:], rows) for name, rows in groups.items())
 
     def _face_ids(self):
         return {str(item["id"]) for item in self.settings["faces"]}
@@ -956,17 +815,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.persist()
         self._draw_preview()
 
-    def _build_side(self):
-        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        side.set_size_request(390, -1)
-        side.set_vexpand(True)
-        side.pack_start(self._build_todos(), False, False, 0)
-        side.pack_start(self._build_display(), False, False, 0)
-        return side
-
     def _build_display(self):
         display, display_box = self._card()
-        display_box.pack_start(kicker("DISPLAY"), False, False, 0)
+        display_box.pack_start(kicker("Resolution"), False, False, 0)
         options = [(item.replace("x", "×"), item) for item in self.settings["resolutions"]]
         if self._resolution not in self.settings["resolutions"]:
             options.append((self._resolution.replace("x", "×"), self._resolution))
@@ -1001,7 +852,7 @@ class ControlWindow(Gtk.ApplicationWindow):
 
     def _build_idle(self):
         idle, idle_box = self._card()
-        idle_box.pack_start(kicker("WHEN YOU LEAVE"), False, False, 0)
+        idle_box.pack_start(kicker("When you leave"), False, False, 0)
         idle_row, self._idle_chips, _choose_idle = choice_row(
             [(item["label"], int(item["secs"])) for item in self.settings["idle_choices"]],
             self._idle_secs,
@@ -1025,15 +876,18 @@ class ControlWindow(Gtk.ApplicationWindow):
         stay_row.pack_start(stay_name, True, True, 0)
         stay_row.pack_start(self.stay, False, False, 0)
         idle_box.pack_start(stay_row, False, False, 0)
+        return idle
 
-        bright_head = Gtk.Box(spacing=8)
-        bright_name = Gtk.Label(label="Brightness", xalign=0)
-        bright_name.get_style_context().add_class("quiet")
-        bright_name.set_hexpand(True)
+    def _build_brightness(self):
+        card, box = self._card()
+        head = Gtk.Box(spacing=8)
+        name = Gtk.Label(label="Brightness", xalign=0)
+        name.get_style_context().add_class("quiet")
+        name.set_hexpand(True)
         self.bright_value = Gtk.Label(label="—", xalign=1)
-        bright_head.pack_start(bright_name, True, True, 0)
-        bright_head.pack_start(self.bright_value, False, False, 0)
-        idle_box.pack_start(bright_head, False, False, 0)
+        head.pack_start(name, True, True, 0)
+        head.pack_start(self.bright_value, False, False, 0)
+        box.pack_start(head, False, False, 0)
         self._bright_max = 4095
         if self._default_bright:
             self._bright_max = max(self._bright_max, int(self._default_bright))
@@ -1043,10 +897,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.bright.connect("value-changed", self._on_bright_slide)
         self.bright.connect("button-press-event", self._hold_bright)
         self.bright.connect("button-release-event", self._commit_bright)
-        idle_box.pack_start(self.bright, False, False, 0)
-
+        box.pack_start(self.bright, False, False, 0)
         actions = Gtk.Box(spacing=8)
-        self.dim_button = Gtk.Button(label="Dim now")
+        self.dim_button = Gtk.Button(label="Dim")
         self.wake_button = Gtk.Button(label="Wake")
         for button in (self.dim_button, self.wake_button):
             button.get_style_context().add_class("ghost")
@@ -1055,49 +908,64 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.wake_button.connect("clicked", lambda *_: self.session.wake_now())
         actions.pack_start(self.dim_button, True, True, 0)
         actions.pack_start(self.wake_button, True, True, 0)
-        idle_box.pack_start(actions, False, False, 0)
-        return idle
+        box.pack_start(actions, False, False, 0)
+        return card
 
-    def _build_footer(self):
-        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    def _build_clock_view(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card, box = self._card()
         faces, self._face_chips, _choose_face = linked_choice_rows(
             self._face_groups(),
             self._face,
             self._pick_face,
         )
-        footer.pack_start(faces, False, False, 0)
-
+        box.pack_start(faces, False, False, 0)
         tools = Gtk.Box(spacing=8)
-        self.show_clock = self._toggle("Clock", self.settings["clock"])
+        self.show_clock = self._toggle("Show clock", self.settings["clock"])
         self.hour12 = self._toggle("12-hour", self.settings["hour12"])
-        for chip in (self.show_clock, self.hour12):
-            tools.pack_start(chip, False, False, 0)
-        gap = Gtk.Box()
-        gap.set_hexpand(True)
-        tools.pack_start(gap, True, True, 0)
-        login = Gtk.Label(label="At login")
-        login.get_style_context().add_class("quiet")
-        tools.pack_start(login, False, False, 0)
+        tools.pack_start(self.show_clock, False, False, 0)
+        tools.pack_start(self.hour12, False, False, 0)
+        box.pack_start(tools, False, False, 0)
+        card_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card_box.pack_start(card, False, False, 0)
+        card_box.pack_start(self._build_todos(), False, False, 0)
+        page.set_valign(Gtk.Align.START)
+        page.pack_start(card_box, False, False, 0)
+        return page
+
+    def _build_setup_view(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_valign(Gtk.Align.START)
+        page.pack_start(self._build_display(), False, False, 0)
+        login, login_box = self._card()
+        row = Gtk.Box(spacing=8)
+        name = Gtk.Label(label="Open when you log in", xalign=0)
+        name.set_hexpand(True)
         self.autostart = Gtk.Switch()
         self.autostart.set_active(self.settings["autostart"])
         self.autostart.set_valign(Gtk.Align.CENTER)
         self.autostart.connect("notify::active", self._on_switch)
-        tools.pack_start(self.autostart, False, False, 0)
+        row.pack_start(name, True, True, 0)
+        row.pack_start(self.autostart, False, False, 0)
+        login_box.pack_start(row, False, False, 0)
+        page.pack_start(login, False, False, 0)
+        quit_row = Gtk.Box()
         quit_button = Gtk.Button(label="Quit")
         quit_button.get_style_context().add_class("link")
+        quit_button.set_halign(Gtk.Align.START)
         quit_button.connect("clicked", lambda *_: self._quit())
-        tools.pack_start(quit_button, False, False, 0)
-        footer.pack_start(tools, False, False, 0)
-        return footer
+        quit_row.pack_start(quit_button, False, False, 0)
+        page.pack_start(quit_row, False, False, 0)
+        return page
 
     def _card(self):
         shell = Gtk.EventBox()
         shell.get_style_context().add_class("card")
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        box.set_margin_start(16)
-        box.set_margin_end(16)
-        box.set_margin_top(12)
-        box.set_margin_bottom(12)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
         shell.add(box)
         return shell, box
 

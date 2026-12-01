@@ -1,0 +1,174 @@
+window {
+    background-color: #0c0c0c;
+    color: #f4f1ea;
+    font-family: "Ubuntu Sans", "Cantarell", sans-serif;
+}
+label { color: #f4f1ea; }
+label.quiet { color: #8a847c; }
+label.faint { color: #5e5a55; font-size: 11px; }
+label.display { font-size: 22px; }
+label.status { font-size: 13px; }
+label.detail { color: #8a847c; font-size: 13px; }
+label.live { color: #f4f1ea; }
+label.bad { color: #e7b1a4; }
+label.dot { font-size: 9px; }
+label.dot.live { color: #e7d3b0; }
+label.dot.bad { color: #e7b1a4; }
+label.dot.off { color: #5e5a55; }
+
+.card {
+    background-color: #141414;
+    border-radius: 14px;
+}
+.stage {
+    background-color: #000000;
+    border-radius: 16px;
+}
+scrolledwindow, viewport {
+    background-color: transparent;
+    border: none;
+}
+
+button {
+    background-image: none;
+    box-shadow: none;
+    outline: none;
+    border: none;
+    min-height: 0;
+}
+button:focus { outline: none; box-shadow: none; }
+button.primary {
+    background-color: #f4f1ea;
+    color: #141414;
+    border-radius: 999px;
+    padding: 6px 16px;
+    font-weight: 600;
+}
+button.primary:hover { background-color: #ffffff; }
+button.stop {
+    background-color: transparent;
+    color: #f4f1ea;
+    border: 1px solid #3a3835;
+    border-radius: 999px;
+    padding: 6px 16px;
+}
+button.stop:hover { background-color: #1a1a1a; }
+button.ghost {
+    background-color: #1c1c1c;
+    color: #f4f1ea;
+    border-radius: 999px;
+    padding: 4px 12px;
+}
+button.ghost:hover { background-color: #262626; }
+button.link {
+    background-color: transparent;
+    color: #8a847c;
+    padding: 2px 6px;
+    border-radius: 8px;
+}
+button.link:hover { color: #f4f1ea; background-color: #1a1a1a; }
+button.chip {
+    background-color: transparent;
+    color: #a39e96;
+    border: 1px solid #2c2a28;
+    border-radius: 999px;
+    padding: 3px 10px;
+}
+button.chip label { color: #c8c2b8; }
+button.chip:hover { border-color: #6a655e; }
+button.chip:hover label { color: #f4f1ea; }
+button.chip.on {
+    background-color: #f4f1ea;
+    color: #161616;
+    border-color: #f4f1ea;
+}
+button.chip.on label { color: #161616; }
+button.chip:disabled { color: #4a4744; border-color: #222; }
+button:disabled { color: #6a655e; }
+
+entry {
+    background-color: #0e0e0e;
+    color: #f4f1ea;
+    border: 1px solid #2c2a28;
+    border-radius: 8px;
+    padding: 4px 8px;
+    box-shadow: none;
+    min-height: 0;
+    caret-color: #f4f1ea;
+}
+entry:focus { border-color: #8a847c; }
+entry:disabled { color: #5e5a55; }
+
+scale { color: #f4f1ea; }
+scale trough {
+    background-color: #2a2826;
+    background-image: none;
+    border: none;
+    min-height: 3px;
+    border-radius: 99px;
+}
+scale trough highlight,
+scale highlight {
+    background-color: #f4f1ea;
+    background-image: none;
+    border: none;
+}
+scale slider {
+    background-color: #f4f1ea;
+    background-image: none;
+    border: none;
+    min-width: 12px;
+    min-height: 12px;
+    border-radius: 99px;
+}
+switch {
+    background-color: #2a2826;
+    border: none;
+    border-radius: 99px;
+    min-width: 36px;
+    min-height: 20px;
+}
+switch slider {
+    background-color: #c8c2b8;
+    border-radius: 99px;
+    min-width: 14px;
+    min-height: 14px;
+}
+switch:checked { background-color: #f4f1ea; }
+switch:checked slider { background-color: #161616; }
+label.done { color: #6a655e; }
+button.mark {
+    min-width: 15px;
+    min-height: 15px;
+    padding: 0;
+    border-radius: 99px;
+    border: 1px solid #6a655e;
+    background-color: transparent;
+    background-image: none;
+}
+button.quiet-x {
+    background-color: transparent;
+    color: #8a847c;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 8px;
+}
+button.quiet-x label { color: #8a847c; }
+button.quiet-x:hover { background-color: #1c1c1c; }
+button.quiet-x:hover label { color: #f4f1ea; }
+
+button.nav {
+    background-color: transparent;
+    color: #8a847c;
+    border-radius: 999px;
+    padding: 4px 12px;
+}
+button.nav label { color: #8a847c; }
+button.nav:hover { background-color: #161616; }
+button.nav:hover label { color: #f4f1ea; }
+button.nav.on {
+    background-color: #1c1c1c;
+    color: #f4f1ea;
+}
+button.nav.on label { color: #f4f1ea; }
