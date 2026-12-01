@@ -107,7 +107,38 @@
   "show_ring": true,
   "show_date": true,
   "show_day": true,
-  "todos": [],
+  "todos": [
+    {
+      "text": "somthing",
+      "done": false,
+      "color": "#e2b15a"
+    },
+    {
+      "text": "somthing",
+      "done": false,
+      "color": "#e08a6a"
+    },
+    {
+      "text": "yoo",
+      "done": false,
+      "color": "#8fb59a"
+    },
+    {
+      "text": "yoooo",
+      "done": false,
+      "color": "#7eb0d4"
+    },
+    {
+      "text": "yoooooo",
+      "done": false,
+      "color": "#c4a4d4"
+    },
+    {
+      "text": "yooooooooo",
+      "done": false,
+      "color": "#e2b15a"
+    }
+  ],
   "task_colors": [
     "#e2b15a",
     "#e08a6a",

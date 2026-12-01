@@ -660,16 +660,12 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._clear_done.set_no_show_all(True)
         self._clear_done.connect("clicked", self._clear_finished)
         head.pack_start(self._clear_done, False, False, 0)
-        self._add_todo_btn = Gtk.Button(label="Add")
-        self._add_todo_btn.get_style_context().add_class("link")
-        self._add_todo_btn.connect("clicked", self._toggle_todo_entry)
-        head.pack_start(self._add_todo_btn, False, False, 0)
         box.pack_start(head, False, False, 0)
 
         self._add_row = Gtk.Box(spacing=6)
-        self._add_row.set_no_show_all(True)
         self._todo_entry = Gtk.Entry()
         self._todo_entry.set_placeholder_text("Add a task")
+        self._todo_entry.set_hexpand(True)
         self._todo_entry.connect("activate", self._add_todo)
         self._todo_entry.connect("key-press-event", self._todo_key)
         save = Gtk.Button(label="Add")
@@ -743,17 +739,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         row.pack_start(remove, False, False, 0)
         return row
 
-    def _toggle_todo_entry(self, *_args):
-        show = not self._add_row.get_visible()
-        self._add_row.set_visible(show)
-        if show:
-            self._todo_entry.grab_focus()
-        else:
-            self._todo_entry.set_text("")
-
     def _todo_key(self, _entry, event):
         if event.keyval == Gdk.KEY_Escape:
-            self._add_row.set_visible(False)
             self._todo_entry.set_text("")
             return True
         return False
@@ -764,7 +751,7 @@ class ControlWindow(Gtk.ApplicationWindow):
             return
         self._todos.append({"text": text[:120], "done": False, "color": self._next_color()})
         self._todo_entry.set_text("")
-        self._add_row.set_visible(False)
+        self._todo_entry.grab_focus()
         self._fill_todos()
         self.persist()
         self._draw_preview()
