@@ -1,0 +1,177 @@
+{
+  "resolution": "2400x1080",
+  "resolutions": [
+    "2400x1080",
+    "1600x720",
+    "1200x540"
+  ],
+  "port": 5900,
+  "password": "yourpass",
+  "idle_secs": 60,
+  "idle_choices": [
+    {
+      "secs": 30,
+      "label": "30s"
+    },
+    {
+      "secs": 60,
+      "label": "1m"
+    },
+    {
+      "secs": 120,
+      "label": "2m"
+    },
+    {
+      "secs": 300,
+      "label": "5m"
+    },
+    {
+      "secs": 600,
+      "label": "10m"
+    }
+  ],
+  "mode": "dim",
+  "modes": [
+    {
+      "id": "dim",
+      "label": "Dim + clock"
+    },
+    {
+      "id": "sleep",
+      "label": "Screen off"
+    }
+  ],
+  "clock": true,
+  "stay_awake": true,
+  "phone_lock": false,
+  "autostart": true,
+  "hour12": false,
+  "face": "hue",
+  "faces": [
+    {
+      "id": "orbit",
+      "label": "Orbit",
+      "group": "clock"
+    },
+    {
+      "id": "stack",
+      "label": "Stack",
+      "group": "clock"
+    },
+    {
+      "id": "hands",
+      "label": "Hands",
+      "group": "clock"
+    },
+    {
+      "id": "sweep",
+      "label": "Sweep",
+      "group": "clock"
+    },
+    {
+      "id": "hue",
+      "label": "Hue",
+      "group": "clock"
+    },
+    {
+      "id": "blocks",
+      "label": "Blocks",
+      "group": "clock"
+    },
+    {
+      "id": "arcade",
+      "label": "Arcade",
+      "group": "game"
+    },
+    {
+      "id": "radar",
+      "label": "Radar",
+      "group": "game"
+    },
+    {
+      "id": "pixel",
+      "label": "Pixel",
+      "group": "game"
+    },
+    {
+      "id": "boss",
+      "label": "Boss",
+      "group": "game"
+    },
+    {
+      "id": "lap",
+      "label": "Lap",
+      "group": "game"
+    }
+  ],
+  "show_ring": true,
+  "show_date": true,
+  "show_day": true,
+  "todos": [],
+  "task_colors": [
+    "#e2b15a",
+    "#e08a6a",
+    "#8fb59a",
+    "#7eb0d4",
+    "#c4a4d4"
+  ],
+  "brightness": 7712,
+  "dim_floor": 1500,
+  "sounds": [
+    {
+      "id": "2",
+      "label": "Ring",
+      "command": "NORMAL"
+    },
+    {
+      "id": "1",
+      "label": "Vibrate",
+      "command": "VIBRATE"
+    },
+    {
+      "id": "0",
+      "label": "Silent",
+      "command": "SILENT"
+    }
+  ],
+  "dnd": [
+    {
+      "id": "0",
+      "label": "Off",
+      "command": "off"
+    },
+    {
+      "id": "1",
+      "label": "Priority",
+      "command": "priority"
+    },
+    {
+      "id": "3",
+      "label": "Alarms",
+      "command": "alarms"
+    },
+    {
+      "id": "2",
+      "label": "Silence",
+      "command": "none"
+    }
+  ],
+  "charge_limits": [
+    {
+      "id": "0",
+      "label": "Off"
+    },
+    {
+      "id": "80",
+      "label": "80%"
+    },
+    {
+      "id": "85",
+      "label": "85%"
+    },
+    {
+      "id": "90",
+      "label": "90%"
+    }
+  ]
+}

@@ -54,9 +54,8 @@ def command_map(items):
     return {str(item["id"]): str(item["command"]) for item in items}
 
 
-RING_CMD = command_map(store.DEFAULTS["sounds"])
-ZEN_CMD = command_map(store.DEFAULTS["dnd"])
-RING = set(RING_CMD)
+def _db():
+    return store.load()
 
 
 def paired_ringer(mode):
@@ -133,10 +132,15 @@ def parse_phone(text):
         sims.append(f"{name} {kind}".strip())
     sim_text = "  ·  ".join(part for part in sims if part) or "—"
 
+    db = _db()
+    sound_ids = {str(item["id"]) for item in db["sounds"]}
+    dnd_ids = {str(item["id"]) for item in db["dnd"]}
     ringer = _setting(text, "RING")
-    zen = _setting(text, "ZEN") or "0"
-    if ringer not in RING:
+    zen = _setting(text, "ZEN")
+    if ringer not in sound_ids:
         ringer = ""
+    if zen not in dnd_ids:
+        zen = ""
     try:
         limit_level = int(_setting(text, "LIMIT_AT"))
     except ValueError:
@@ -145,7 +149,7 @@ def parse_phone(text):
         "battery": battery_text,
         "sim": sim_text,
         "ringer": ringer,
-        "zen": zen if zen in ZEN_CMD else "0",
+        "zen": zen,
         "limit_on": _setting(text, "LIMIT") == "1",
         "limit_level": limit_level,
     }
@@ -213,21 +217,15 @@ class Session:
         self.settings = dict(settings)
 
     def _opt(self, key):
-        if isinstance(self.settings, dict) and key in self.settings and self.settings[key] not in (None, ""):
-            return self.settings[key]
-        return store.DEFAULTS[key]
+        return self.settings[key]
 
     def _command(self, key, mode):
-        items = self.settings.get(key) if isinstance(self.settings, dict) else None
-        return command_map(items or store.DEFAULTS[key]).get(str(mode))
+        return command_map(self.settings[key]).get(str(mode))
 
     def _bright_target(self, current=None):
         if current:
             return int(current)
-        saved = self.settings.get("brightness") if isinstance(self.settings, dict) else None
-        if saved:
-            return int(saved)
-        return int(self._opt("dim_floor")) * 2
+        return int(self.settings["brightness"])
 
     def snapshot(self):
         return {
@@ -239,7 +237,7 @@ class Session:
             "bright_max": self.bright_max,
             "saved": self.saved_bright,
             "phone": self._phone,
-            "phone_lock": bool(self.settings.get("phone_lock")),
+            "phone_lock": bool(self.settings["phone_lock"]),
             "running": self.running,
             "left_at": self.left_at,
         }
@@ -298,7 +296,7 @@ class Session:
         self._revive_watch()
         if not (self.running and self.watch_ok and not self.pointer_on and not self.idle):
             return
-        wait = max(15, int(self._opt("idle_secs")))
+        wait = int(self.settings["idle_secs"])
         if time.monotonic() - self.left_at >= wait:
             self.idle = True
             self._push()
@@ -368,7 +366,7 @@ class Session:
             self._apply_saved_brightness()
             port = int(self._opt("port"))
             self._adb("reverse", f"tcp:{port}", f"tcp:{port}")
-            if self.settings.get("stay_awake", True):
+            if self.settings["stay_awake"]:
                 self._adb("shell", "svc", "power", "stayon", "usb")
             resolution = str(self._opt("resolution"))
             self._detail = f"Starting the {resolution} display on {name}"
@@ -592,7 +590,7 @@ class Session:
 
     def _launch_krfb(self):
         resolution = str(self._opt("resolution"))
-        password = str(self._opt("password") or "")
+        password = str(self.settings["password"])
         port = str(int(self._opt("port")))
         if not password:
             raise RuntimeError("Set a VNC password before starting.")
@@ -858,7 +856,7 @@ class Session:
         if not self.saved_bright:
             self._capture_brightness()
         target = self._bright_target(self.saved_bright)
-        dim = max(target // 2, int(self._opt("dim_floor")))
+        dim = max(target // 2, int(self.settings["dim_floor"]))
         self._dimmed_to = dim
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(dim))
@@ -988,8 +986,8 @@ class Session:
                     if self._canvas_focused():
                         break
                     time.sleep(0.35)
-            self.settings["phone_lock"] = True
-            self._phone_lock_work(True)
+            if self.settings["phone_lock"]:
+                self._phone_lock_work(True)
             self._vnc_ready = True
             self._push()
         finally:
@@ -1071,7 +1069,7 @@ class Session:
                     self.saved_bright = value
                     self._write_bright(value)
             self._read_phone()
-            if self.settings.get("phone_lock") and self.running:
+            if self.settings["phone_lock"] and self.running:
                 task, pinned = self._bvnc_lock()
                 if task and not pinned:
                     self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "1")

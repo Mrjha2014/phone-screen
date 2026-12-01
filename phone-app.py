@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 
 import session as engine
 from session import Session
-from settings import ensure, save
+from settings import load, save
 
 ROOT = Path(__file__).resolve().parent
 ICON = ROOT / "phone-screen.png"
@@ -383,7 +383,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         except Exception:
             pass
 
-        self.settings = ensure()
+        self.settings = load()
         css = Gtk.CssProvider()
         css.load_from_data(CSS + color_css(self.settings["task_colors"]))
         Gtk.StyleContext.add_provider_for_screen(
@@ -410,7 +410,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._mode = self.settings["mode"]
         self._idle_secs = int(self.settings["idle_secs"])
         self._face = self.settings["face"]
-        self._todos = [dict(item) for item in self.settings.get("todos") or []]
+        self._todos = [dict(item) for item in self.settings["todos"]]
 
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         page.set_margin_start(22)
@@ -1209,11 +1209,6 @@ class ControlWindow(Gtk.ApplicationWindow):
                 for chip in self._limit_chips:
                     chip.mark(chip.value == limit)
                 self._phone_guard = False
-        if payload.get("phone_lock") and not self.phone_lock.get_active():
-            self._phone_guard = True
-            self.phone_lock.set_active(True)
-            self._phone_guard = False
-            self.persist()
 
     def _draw_preview(self):
         try:
