@@ -289,6 +289,22 @@ def field(caption, widget):
     return row
 
 
+class PreviewImage(Gtk.Image):
+    """Shows the clock without letting the picture decide the window size."""
+
+    def do_get_preferred_width(self):
+        return (1, 1)
+
+    def do_get_preferred_height(self):
+        return (1, 1)
+
+    def do_get_preferred_width_for_height(self, _height):
+        return (1, 1)
+
+    def do_get_preferred_height_for_width(self, _width):
+        return (1, 1)
+
+
 class Choice(Gtk.Button):
     """One option in a pill group. Selecting it clears the others."""
 
@@ -576,6 +592,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._prepare_window_size()
         self._loading = True
         self._hold = None
+        self._preview_pixbuf = None
         self._bright_hold = 0
         self._default_bright = self.settings.get("brightness")
         self._phone_guard = False
@@ -591,11 +608,11 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._face = self.settings["face"]
         self._todos = [dict(item) for item in self.settings["todos"]]
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         page.set_margin_start(22)
         page.set_margin_end(22)
-        page.set_margin_top(18)
-        page.set_margin_bottom(16)
+        page.set_margin_top(12)
+        page.set_margin_bottom(10)
         page.pack_start(self._build_header(), False, False, 0)
 
         body = Gtk.Box(spacing=16)
@@ -607,7 +624,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         page.pack_start(self._build_footer(), False, False, 0)
 
         scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_overlay_scrolling(False)
         scroll.set_propagate_natural_width(False)
         scroll.set_propagate_natural_height(False)
         scroll.add(page)
@@ -765,17 +783,11 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_stage(self):
         self.stage = Gtk.EventBox()
         self.stage.get_style_context().add_class("stage")
-        self.stage.set_size_request(420, 88)
-        self.preview = Gtk.Image()
-        frame = Gtk.ScrolledWindow()
-        frame.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
-        frame.set_shadow_type(Gtk.ShadowType.NONE)
-        frame.set_propagate_natural_width(False)
-        frame.set_propagate_natural_height(False)
-        frame.set_hexpand(True)
-        frame.set_vexpand(True)
-        frame.add(self.preview)
-        self.stage.add(frame)
+        self.stage.set_size_request(420, 80)
+        self.preview = PreviewImage()
+        self.preview.set_hexpand(True)
+        self.preview.set_vexpand(True)
+        self.stage.add(self.preview)
         return self.stage
 
     def _build_todos(self):
@@ -814,11 +826,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_shadow_type(Gtk.ShadowType.NONE)
-        scroll.set_min_content_height(120)
-        scroll.set_vexpand(True)
+        scroll.set_min_content_height(0)
         scroll.add(self._todo_rows)
         box.pack_start(scroll, True, True, 0)
-        card.set_vexpand(True)
         self._fill_todos()
         return card
 
@@ -835,7 +845,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         elif done_n:
             self._todo_count.set_text("All done")
         else:
-            self._todo_count.set_text("All clear")
+            self._todo_count.set_text("")
         self._clear_done.set_visible(done_n > 0)
         self._todo_rows.show_all()
 
@@ -950,7 +960,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         side.set_size_request(390, -1)
         side.set_vexpand(True)
-        side.pack_start(self._build_todos(), True, True, 0)
+        side.pack_start(self._build_todos(), False, False, 0)
         side.pack_start(self._build_display(), False, False, 0)
         return side
 
@@ -971,7 +981,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.port.set_input_purpose(Gtk.InputPurpose.DIGITS)
         self.port.set_halign(Gtk.Align.END)
         self.port.set_size_request(88, -1)
-        self.port.connect("changed", lambda *_: self._paint_vnc())
         self.port.connect("focus-out-event", self._commit_text)
         display_box.pack_start(field("Port", self.port), False, False, 0)
 
@@ -988,18 +997,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         secret.pack_end(self._reveal, False, False, 0)
         secret.pack_end(self.password, False, False, 0)
         display_box.pack_start(field("Password", secret), False, False, 0)
-
-        vnc = Gtk.Box(spacing=6)
-        self.vnc_label = Gtk.Label(xalign=0)
-        self.vnc_label.get_style_context().add_class("quiet")
-        self.vnc_label.set_hexpand(True)
-        self.copy_btn = Gtk.Button(label="Copy")
-        self.copy_btn.get_style_context().add_class("link")
-        self.copy_btn.connect("clicked", self._copy_vnc)
-        vnc.pack_start(self.vnc_label, True, True, 0)
-        vnc.pack_end(self.copy_btn, False, False, 0)
-        display_box.pack_start(vnc, False, False, 0)
-        self._paint_vnc()
         return display
 
     def _build_idle(self):
@@ -1019,7 +1016,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         idle_box.pack_start(mode_row, False, False, 0)
 
         stay_row = Gtk.Box(spacing=8)
-        stay_name = Gtk.Label(label="Stay awake on USB", xalign=0)
+        stay_name = Gtk.Label(label="Stay awake", xalign=0)
         stay_name.set_hexpand(True)
         self.stay = Gtk.Switch()
         self.stay.set_active(self.settings["stay_awake"])
@@ -1071,7 +1068,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         footer.pack_start(faces, False, False, 0)
 
         tools = Gtk.Box(spacing=8)
-        self.show_clock = self._toggle("On idle", self.settings["clock"])
+        self.show_clock = self._toggle("Clock", self.settings["clock"])
         self.hour12 = self._toggle("12-hour", self.settings["hour12"])
         for chip in (self.show_clock, self.hour12):
             tools.pack_start(chip, False, False, 0)
@@ -1099,8 +1096,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_start(16)
         box.set_margin_end(16)
-        box.set_margin_top(14)
-        box.set_margin_bottom(14)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
         shell.add(box)
         return shell, box
 
@@ -1169,6 +1166,24 @@ class ControlWindow(Gtk.ApplicationWindow):
                 break
         if desk is None:
             self.move(40, 28)
+            self._placed = True
+            return False
+        work = None
+        display = Gdk.Display.get_default()
+        if display is not None:
+            for i in range(display.get_n_monitors()):
+                monitor = display.get_monitor(i)
+                geo = monitor.get_geometry()
+                if geo.x == desk.x and geo.y == desk.y:
+                    work = monitor.get_workarea()
+                    break
+        if work is not None:
+            width, height = self.get_size()
+            limit_w = max(640, work.width - 24)
+            limit_h = max(420, work.height - 16)
+            if width > limit_w or height > limit_h:
+                self.resize(min(width, limit_w), min(height, limit_h))
+            self.move(work.x + 16, work.y + 8)
         else:
             self.move(desk.x + 36, desk.y + 24)
         self._placed = True
@@ -1194,20 +1209,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         show = not self.password.get_visibility()
         self.password.set_visibility(show)
         self._reveal.set_label("Hide" if show else "Show")
-
-    def _copy_vnc(self, _button):
-        text = f"localhost:{self._port_value()}"
-        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
-        self.copy_btn.set_label("Copied")
-        GLib.timeout_add(1200, self._reset_copy)
-        return False
-
-    def _reset_copy(self):
-        self.copy_btn.set_label("Copy")
-        return False
-
-    def _paint_vnc(self):
-        self.vnc_label.set_text(f"localhost:{self._port_value()}")
 
     def _port_value(self):
         try:
@@ -1267,7 +1268,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         install_autostart(self.settings["autostart"])
 
     def _commit_text(self, *_args):
-        self._paint_vnc()
         self.persist()
         return False
 
@@ -1343,7 +1343,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         if state == "stopped":
             self._external = engine._krfb_alive()
         titles = {
-            "stopped": "Already on" if self._external else "Off",
+            "stopped": "On" if self._external else "Off",
             "starting": "Starting",
             "running": "On",
             "stopping": "Stopping",
@@ -1419,8 +1419,8 @@ class ControlWindow(Gtk.ApplicationWindow):
 
     def _draw_preview(self):
         try:
-            width = self.stage.get_allocated_width()
-            height = self.stage.get_allocated_height()
+            width = self.preview.get_allocated_width()
+            height = self.preview.get_allocated_height()
             if width < 80 or height < 80:
                 return
             style = self._style()
