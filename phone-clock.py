@@ -771,29 +771,492 @@ def render_blocks(width, height, now, t, hour12):
     return image
 
 
+PIXEL_GLYPHS = {
+    "0": ("11111", "10001", "10001", "10001", "10001", "10001", "11111"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("11111", "00001", "00001", "11111", "10000", "10000", "11111"),
+    "3": ("11111", "00001", "00001", "11111", "00001", "00001", "11111"),
+    "4": ("10001", "10001", "10001", "11111", "00001", "00001", "00001"),
+    "5": ("11111", "10000", "10000", "11111", "00001", "00001", "11111"),
+    "6": ("11111", "10000", "10000", "11111", "10001", "10001", "11111"),
+    "7": ("11111", "00001", "00001", "00010", "00100", "00100", "00100"),
+    "8": ("11111", "10001", "10001", "11111", "10001", "10001", "11111"),
+    "9": ("11111", "10001", "10001", "11111", "00001", "00001", "11111"),
+    ":": ("0", "1", "1", "0", "1", "1", "0"),
+}
+
+
+def draw_pixels(draw, text, x, y, cell, gap, fill):
+    """Chunky bitmap glyphs. Each lit cell is a tile, not a font."""
+    cursor = x
+    shadow = (0, 0, 0, 160)
+    step = cell + gap
+    for index, ch in enumerate(text):
+        glyph = PIXEL_GLYPHS.get(ch, PIXEL_GLYPHS["0"])
+        cols = len(glyph[0])
+        for row, bits in enumerate(glyph):
+            for col, bit in enumerate(bits):
+                if bit != "1":
+                    continue
+                px = cursor + col * step
+                py = y + row * step
+                draw.rectangle((px + 1, py + 1, px + cell, py + cell), fill=shadow)
+                draw.rectangle((px, py, px + max(cell - 1, 0), py + max(cell - 1, 0)), fill=fill)
+        cursor += cols * step - gap
+        if index != len(text) - 1:
+            cursor += cell * 2
+    return cursor - x
+
+
+def stadium_point(unit, cx, cy, straight, radius):
+    """A point on a racetrack, clockwise from the top-left corner."""
+    unit = unit % 1.0
+    length = 2 * straight + 2 * math.pi * radius
+    dist = unit * length
+    left = cx - straight / 2
+    right = cx + straight / 2
+    if dist <= straight:
+        return left + dist, cy - radius
+    dist -= straight
+    bend = math.pi * radius
+    if dist <= bend:
+        angle = -math.pi / 2 + dist / radius
+        return right + math.cos(angle) * radius, cy + math.sin(angle) * radius
+    dist -= bend
+    if dist <= straight:
+        return right - dist, cy + radius
+    dist -= straight
+    angle = math.pi / 2 + dist / radius
+    return left + math.cos(angle) * radius, cy + math.sin(angle) * radius
+
+
+def render_arcade(width, height, now, t, hour12):
+    """A cabinet score. Coins fill up as the minute's seconds pass."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    amber = ACCENTS[0] + (255,)
+    clay = ACCENTS[1] + (255,)
+    label_face = font(max(12, 15 * s), 700)
+    time_face = font(max(36, 96 * s), 650)
+    date_face = font(max(11, 14 * s), 500)
+    date = caption_text(now, hour12)
+    date_track = 1.3 * s
+    cell = max(time_face.getlength(ch) for ch in "0123456789")
+    colon_w = time_face.getlength(":")
+    colon_gap = 8 * s
+    time_w = cell * 4 + colon_w + colon_gap * 2
+    time_box = time_face.getbbox("8", anchor="ls")
+    digit_h = time_box[3] - time_box[1]
+    pad_x, pad_y = 26 * s, 16 * s
+    well_w = time_w + pad_x * 2
+    well_h = digit_h + pad_y * 2
+    coins, coin, coin_gap = 10, max(8, 13 * s), 7 * s
+    coin_w = coins * coin + (coins - 1) * coin_gap
+    label = "1UP"
+    label_w = text_width(label, label_face, 1.6 * s)
+    date_w = text_width(date, date_face, date_track)
+    label_box = label_face.getbbox("H", anchor="ls")
+    date_box = date_face.getbbox("H", anchor="ls")
+    group_w = max(well_w, coin_w, label_w, date_w)
+    group_h = (
+        (label_box[3] - label_box[1])
+        + 12 * s
+        + well_h
+        + 16 * s
+        + coin
+        + 14 * s
+        + (date_box[3] - date_box[1])
+    )
+    gx, gy = place(t, width, height, group_w, group_h, 28 * s)
+    draw_tracked(
+        draw,
+        label,
+        gx,
+        gy - label_box[1],
+        label_face,
+        clay,
+        1.6 * s,
+        anchor="ls",
+    )
+    well_y = gy + (label_box[3] - label_box[1]) + 12 * s
+    well_x = gx + (group_w - well_w) / 2
+    draw.rounded_rectangle(
+        (well_x, well_y, well_x + well_w, well_y + well_h),
+        radius=min(18 * s, well_h / 3),
+        fill=(18, 14, 10, 255),
+    )
+    text_x = well_x + pad_x
+    text_y = well_y + pad_y - time_box[1]
+    draw_tabular(draw, hours, text_x, text_y, time_face, amber, anchor="ls")
+    colon_on = (now.microsecond // 500000) == 0
+    colon_x = text_x + cell * 2 + colon_gap
+    colon_box = time_face.getbbox(":", anchor="ls")
+    colon_shift = (time_box[1] + time_box[3]) / 2 - (colon_box[1] + colon_box[3]) / 2
+    if colon_on:
+        draw.text((colon_x, text_y + colon_shift), ":", font=time_face, fill=amber, anchor="ls")
+    draw_tabular(draw, minutes, colon_x + colon_w + colon_gap, text_y, time_face, amber, anchor="ls")
+
+    lit = int(math.ceil(sec_frac * coins - 1e-6))
+    row_y = well_y + well_h + 16 * s
+    row_x = gx + (group_w - coin_w) / 2
+    for index in range(coins):
+        cx = row_x + index * (coin + coin_gap) + coin / 2
+        cy = row_y + coin / 2
+        if index < lit:
+            draw.ellipse((cx - coin / 2, cy - coin / 2, cx + coin / 2, cy + coin / 2), fill=amber)
+            hole = coin * 0.28
+            draw.ellipse((cx - hole, cy - hole, cx + hole, cy + hole), fill=(18, 14, 10, 255))
+        else:
+            draw.ellipse(
+                (cx - coin / 2, cy - coin / 2, cx + coin / 2, cy + coin / 2),
+                outline=TRACK,
+                width=max(2, int(round(2 * s))),
+            )
+    date_y = row_y + coin + 14 * s - date_box[1]
+    draw_tracked(draw, date, gx + (group_w - date_w) / 2, date_y, date_face, MUTED, date_track, anchor="ls")
+    return image
+
+
+def render_radar(width, height, now, t, hour12):
+    """A sweep display. The arm is the second, the figures sit in the hole."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    phosphor = (132, 230, 168, 255)
+    dim = (46, 92, 68, 255)
+    date = caption_text(now, hour12)
+    date_face = font(max(11, 14 * s), 500)
+    date_track = 1.3 * s
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+    diameter = min(height * 0.62, width * 0.42)
+    r = diameter / 2
+    group_w = max(diameter, date_w)
+    group_h = diameter + 14 * s + (date_box[3] - date_box[1])
+    gx, gy = place(t, width, height, group_w, group_h, 28 * s)
+    cx = gx + (group_w - diameter) / 2 + r
+    cy = gy + r
+    box = (cx - r, cy - r, cx + r, cy + r)
+    sweep = -90 + sec_frac * 360
+    draw.pieslice(box, -90, sweep if sweep > -89 else -89, fill=(90, 200, 130, 48))
+    hole = r * 0.46
+    draw.ellipse((cx - hole, cy - hole, cx + hole, cy + hole), fill=(0, 0, 0, 255))
+    ring_w = max(2, int(round(2 * s)))
+    for scale in (0.55, 0.78, 1.0):
+        rr = r * scale
+        draw.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=dim, width=ring_w)
+    arm = math.radians(sweep)
+    draw.line(
+        (
+            cx + math.cos(arm) * hole,
+            cy + math.sin(arm) * hole,
+            cx + math.cos(arm) * r,
+            cy + math.sin(arm) * r,
+        ),
+        fill=phosphor,
+        width=max(2, int(round(3 * s))),
+    )
+    bead = 5 * s
+    bx, by = cx + math.cos(arm) * r, cy + math.sin(arm) * r
+    draw.ellipse((bx - bead, by - bead, bx + bead, by + bead), fill=ACCENTS[0] + (255,))
+    for mark in range(12):
+        ang = math.radians(-90 + mark * 30)
+        inner, outer = r * 0.86, r * 0.98
+        draw.line(
+            (
+                cx + math.cos(ang) * inner,
+                cy + math.sin(ang) * inner,
+                cx + math.cos(ang) * outer,
+                cy + math.sin(ang) * outer,
+            ),
+            fill=dim,
+            width=ring_w,
+        )
+    time_face = font(max(22, 40 * s), 500)
+    cell = max(time_face.getlength(ch) for ch in "0123456789")
+    colon_w = time_face.getlength(":")
+    time_w = cell * 4 + colon_w
+    time_box = time_face.getbbox("8", anchor="ls")
+    text_x = cx - time_w / 2
+    text_y = cy - (time_box[1] + time_box[3]) / 2
+    draw_tabular(draw, hours, text_x, text_y, time_face, phosphor, anchor="ls")
+    colon_box = time_face.getbbox(":", anchor="ls")
+    shift = (time_box[1] + time_box[3]) / 2 - (colon_box[1] + colon_box[3]) / 2
+    draw.text((text_x + cell * 2, text_y + shift), ":", font=time_face, fill=phosphor, anchor="ls")
+    draw_tabular(draw, minutes, text_x + cell * 2 + colon_w, text_y, time_face, phosphor, anchor="ls")
+    draw_tracked(
+        draw,
+        date,
+        gx + (group_w - date_w) / 2,
+        gy + diameter + 14 * s - date_box[1],
+        date_face,
+        dim,
+        date_track,
+        anchor="ls",
+    )
+    return image
+
+
+def render_pixel(width, height, now, t, hour12):
+    """Bitmap figures on a platform, with an inventory row for the second."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    gold = ACCENTS[0] + (255,)
+    clay = ACCENTS[1] + (255,)
+    sky = ACCENTS[3] + (255,)
+    cell = max(4, int(round(9 * s)))
+    gap = max(1, int(round(2 * s)))
+    step = cell + gap
+    digit_w = 5 * step - gap
+    colon_w = step - gap
+    glyph_gap = cell * 2
+    time_w = digit_w * 4 + colon_w + glyph_gap * 4
+    time_h = 7 * step - gap
+    slots = 8
+    slot = max(cell * 2, 12 * s)
+    slot_gap = gap * 2
+    slot_w = slots * slot + (slots - 1) * slot_gap
+    date = caption_text(now, hour12)
+    date_face = font(max(11, 14 * s), 500)
+    date_track = 1.2 * s
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+    group_w = max(time_w, slot_w, date_w)
+    group_h = (date_box[3] - date_box[1]) + 12 * s + time_h + 16 * s + slot
+    gx, gy = place(t, width, height, group_w, group_h, 28 * s)
+    draw_tracked(
+        draw,
+        date,
+        gx + (group_w - date_w) / 2,
+        gy - date_box[1],
+        date_face,
+        MUTED,
+        date_track,
+        anchor="ls",
+    )
+    origin_y = gy + (date_box[3] - date_box[1]) + 12 * s
+    origin_x = gx + (group_w - time_w) / 2
+    cursor = origin_x
+    colors = (gold, gold, clay, sky, sky)
+    for ch, color in zip(hours + ":" + minutes, colors):
+        draw_pixels(draw, ch, cursor, origin_y, cell, gap, color)
+        glyph = PIXEL_GLYPHS[ch]
+        cursor += len(glyph[0]) * step - gap + glyph_gap
+    plat_y = origin_y + time_h + 8 * s
+    draw.rectangle(
+        (origin_x, plat_y, origin_x + time_w, plat_y + max(3, int(round(4 * s)))),
+        fill=ACCENTS[2] + (255,),
+    )
+    lit = int(math.ceil(sec_frac * slots - 1e-6))
+    row_x = gx + (group_w - slot_w) / 2
+    row_y = plat_y + 12 * s
+    for index in range(slots):
+        x = row_x + index * (slot + slot_gap)
+        fill = gold if index < lit else TRACK
+        if index == lit - 1:
+            fill = clay
+        draw.rectangle((x, row_y, x + slot, row_y + slot), fill=fill)
+    return image
+
+
+def render_boss(width, height, now, t, hour12):
+    """A nameplate and a health bar that drains across the minute."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    remain = 1 - (now.minute + sec_frac) / 60.0
+    gold = ACCENTS[0] + (255,)
+    crimson = (214, 78, 68, 255)
+    bar_color = blend(ACCENTS[2], crimson[:3], 1 - remain)
+    time_face = font(max(40, 88 * s), 620)
+    label_face = font(max(12, 15 * s), 700)
+    date_face = font(max(11, 14 * s), 500)
+    cell = max(time_face.getlength(ch) for ch in "0123456789")
+    colon_w = time_face.getlength(":")
+    time_w = cell * 4 + colon_w + 12 * s
+    time_box = time_face.getbbox("8", anchor="ls")
+    digit_h = time_box[3] - time_box[1]
+    bar_h = max(14, 22 * s)
+    ring = bar_h * 2.3
+    plate_w = time_w + ring + 36 * s
+    date = caption_text(now, hour12)
+    date_track = 1.3 * s
+    date_w = text_width(date, date_face, date_track)
+    label_box = label_face.getbbox("H", anchor="ls")
+    date_box = date_face.getbbox("H", anchor="ls")
+    group_w = max(plate_w, date_w)
+    group_h = (
+        (label_box[3] - label_box[1])
+        + 8 * s
+        + digit_h
+        + 16 * s
+        + bar_h
+        + 16 * s
+        + (date_box[3] - date_box[1])
+    )
+    gx, gy = place(t, width, height, group_w, group_h, 28 * s)
+    draw_tracked(draw, "HP", gx, gy - label_box[1], label_face, crimson, 1.8 * s, anchor="ls")
+    text_y = gy + (label_box[3] - label_box[1]) + 8 * s - time_box[1]
+    draw_tabular(draw, hours, gx, text_y, time_face, gold, anchor="ls")
+    colon_x = gx + cell * 2 + 6 * s
+    colon_box = time_face.getbbox(":", anchor="ls")
+    shift = (time_box[1] + time_box[3]) / 2 - (colon_box[1] + colon_box[3]) / 2
+    draw.text((colon_x, text_y + shift), ":", font=time_face, fill=gold, anchor="ls")
+    draw_tabular(draw, minutes, colon_x + colon_w + 6 * s, text_y, time_face, gold, anchor="ls")
+
+    bar_y = text_y + time_box[3] + 16 * s
+    bar_x = gx
+    bar_w = plate_w - ring - 16 * s
+    radius = min(8 * s, bar_h / 2)
+    draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=radius, fill=TRACK)
+    filled = max(radius * 2, bar_w * remain)
+    if remain > 0.02:
+        draw.rounded_rectangle(
+            (bar_x, bar_y, bar_x + filled, bar_y + bar_h),
+            radius=radius,
+            fill=bar_color,
+        )
+    segments = 18
+    gap_w = max(2, int(round(3 * s)))
+    for index in range(1, segments):
+        cut = bar_x + bar_w * index / segments
+        draw.line((cut, bar_y, cut, bar_y + bar_h), fill=(0, 0, 0, 255), width=gap_w)
+
+    ring_c = (bar_x + bar_w + 16 * s + ring / 2, bar_y + bar_h / 2)
+    ring_r = ring / 2
+    stroke = max(4, int(round(6 * s)))
+    ring_box = (ring_c[0] - ring_r, ring_c[1] - ring_r, ring_c[0] + ring_r, ring_c[1] + ring_r)
+    draw.arc(ring_box, 0, 360, fill=TRACK, width=stroke)
+    if sec_frac > 0.01:
+        draw.arc(ring_box, -90, -90 + sec_frac * 360, fill=gold, width=stroke)
+
+    draw_tracked(
+        draw,
+        date,
+        gx,
+        bar_y + bar_h + 16 * s - date_box[1],
+        date_face,
+        MUTED,
+        date_track,
+        anchor="ls",
+    )
+    return image
+
+
+def render_lap(width, height, now, t, hour12):
+    """A racetrack. The car is the second, and the time sits in the infield."""
+    s = height / 540.0
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    hours = now.strftime("%I" if hour12 else "%H")
+    minutes = now.strftime("%M")
+    seconds = now.strftime("%S")
+    sec_frac = (now.second + now.microsecond / 1e6) / 60.0
+    sector = int(sec_frac * 3) % 3
+    sector_color = ACCENTS[sector] + (255,)
+    time_face = font(max(32, 64 * s), 560)
+    sec_face = font(max(16, 28 * s), 600)
+    date_face = font(max(11, 14 * s), 500)
+    cell = max(time_face.getlength(ch) for ch in "0123456789")
+    colon_w = time_face.getlength(":")
+    time_w = cell * 4 + colon_w + 10 * s
+    time_box = time_face.getbbox("8", anchor="ls")
+    sec_w = sec_face.getlength(seconds)
+    sec_box = sec_face.getbbox("00", anchor="ls")
+    inline_w = time_w + 16 * s + sec_w
+    stroke = max(5, int(round(10 * s)))
+    digit_h = time_box[3] - time_box[1]
+    radius = max(44 * s, digit_h * 0.78 + stroke)
+    straight = inline_w + 36 * s
+    track_w = straight + radius * 2
+    track_h = radius * 2
+    date = "LAP  " + caption_text(now, hour12)
+    date_track = 1.2 * s
+    date_w = text_width(date, date_face, date_track)
+    date_box = date_face.getbbox("H", anchor="ls")
+    group_w = max(track_w, date_w)
+    group_h = track_h + 16 * s + (date_box[3] - date_box[1])
+    gx, gy = place(t, width, height, group_w, group_h, 28 * s)
+    cx = gx + group_w / 2
+    cy = gy + radius
+    steps = 96
+    for index in range(steps):
+        u0 = index / steps
+        u1 = (index + 1) / steps
+        color = ACCENTS[int(u0 * 3) % 3] + (255,)
+        x0, y0 = stadium_point(u0, cx, cy, straight, radius - stroke / 2)
+        x1, y1 = stadium_point(u1, cx, cy, straight, radius - stroke / 2)
+        draw.line((x0, y0, x1, y1), fill=color, width=stroke)
+    car = 7 * s
+    sx, sy = stadium_point(sec_frac, cx, cy, straight, radius - stroke / 2)
+    draw.ellipse((sx - car, sy - car, sx + car, sy + car), fill=INK)
+
+    text_x = cx - inline_w / 2
+    text_y = cy - (time_box[1] + time_box[3]) / 2
+    draw_tabular(draw, hours, text_x, text_y, time_face, INK, anchor="ls")
+    colon_x = text_x + cell * 2 + 5 * s
+    colon_box = time_face.getbbox(":", anchor="ls")
+    shift = (time_box[1] + time_box[3]) / 2 - (colon_box[1] + colon_box[3]) / 2
+    draw.text((colon_x, text_y + shift), ":", font=time_face, fill=INK, anchor="ls")
+    minute_x = colon_x + colon_w + 5 * s
+    draw_tabular(draw, minutes, minute_x, text_y, time_face, INK, anchor="ls")
+    sec_mid = (sec_box[1] + sec_box[3]) / 2
+    draw.text(
+        (minute_x + cell * 2 + 16 * s, text_y + (time_box[1] + time_box[3]) / 2 - sec_mid),
+        seconds,
+        font=sec_face,
+        fill=sector_color,
+        anchor="ls",
+    )
+    draw_tracked(
+        draw,
+        date,
+        gx + (group_w - date_w) / 2,
+        gy + track_h + 16 * s - date_box[1],
+        date_face,
+        MUTED,
+        date_track,
+        anchor="ls",
+    )
+    return image
+
+
+RENDERERS = {
+    "stack": render_stack,
+    "hands": render_hands,
+    "sweep": render_sweep,
+    "hue": render_hue,
+    "blocks": render_blocks,
+    "arcade": render_arcade,
+    "radar": render_radar,
+    "pixel": render_pixel,
+    "boss": render_boss,
+    "lap": render_lap,
+}
+
+
 def render_clock(width, height, now, t, style=None):
     if style is None:
         style = clock_style()
     face = style.get("face") or "orbit"
     hour12 = bool(style.get("hour12", False))
-    if face == "stack":
-        image = render_stack(width, height, now, t, hour12)
-        draw_tasks(image, style.get("todos"))
-        return image
-    if face == "hands":
-        image = render_hands(width, height, now, t, hour12)
-        draw_tasks(image, style.get("todos"))
-        return image
-    if face == "sweep":
-        image = render_sweep(width, height, now, t, hour12)
-        draw_tasks(image, style.get("todos"))
-        return image
-    if face == "hue":
-        image = render_hue(width, height, now, t, hour12)
-        draw_tasks(image, style.get("todos"))
-        return image
-    if face == "blocks":
-        image = render_blocks(width, height, now, t, hour12)
+    render = RENDERERS.get(face)
+    if render is not None:
+        image = render(width, height, now, t, hour12)
         draw_tasks(image, style.get("todos"))
         return image
     show_ring = True

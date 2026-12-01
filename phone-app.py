@@ -34,6 +34,13 @@ FACE_CHOICES = (
     ("Hue", "hue"),
     ("Blocks", "blocks"),
 )
+GAME_CHOICES = (
+    ("Arcade", "arcade"),
+    ("Radar", "radar"),
+    ("Pixel", "pixel"),
+    ("Boss", "boss"),
+    ("Lap", "lap"),
+)
 
 CSS = b"""
 window {
@@ -353,6 +360,33 @@ class Toggle(Gtk.Button):
         return self._active
 
 
+def linked_choice_rows(groups, selected, on_pick):
+    """Several labeled rows that share one selected value."""
+    buttons = []
+
+    def choose(value, notify=True):
+        for button in buttons:
+            button.mark(button.value == value)
+        if notify:
+            on_pick(value)
+
+    column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    for label, options in groups:
+        row = Gtk.Box(spacing=6)
+        name = kicker(label)
+        name.set_size_request(54, -1)
+        name.set_valign(Gtk.Align.CENTER)
+        row.pack_start(name, False, False, 0)
+        for text, value in options:
+            button = Choice(text, value)
+            button.mark(value == selected)
+            button.connect("clicked", lambda b: choose(b.value))
+            row.pack_start(button, False, False, 0)
+            buttons.append(button)
+        column.pack_start(row, False, False, 0)
+    return column, buttons, choose
+
+
 def choice_row(options, selected, on_pick):
     row = Gtk.Box(spacing=6)
     buttons = []
@@ -474,7 +508,7 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_stage(self):
         self.stage = Gtk.EventBox()
         self.stage.get_style_context().add_class("stage")
-        self.stage.set_size_request(420, 220)
+        self.stage.set_size_request(420, 180)
         self.preview = Gtk.Image()
         frame = Gtk.ScrolledWindow()
         frame.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
@@ -755,14 +789,11 @@ class ControlWindow(Gtk.ApplicationWindow):
 
     def _build_footer(self):
         footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        faces = Gtk.Box(spacing=8)
-        faces.pack_start(kicker("CLOCK"), False, False, 0)
-        face_row, self._face_chips, _choose_face = choice_row(
-            FACE_CHOICES,
+        faces, self._face_chips, _choose_face = linked_choice_rows(
+            (("CLOCK", FACE_CHOICES), ("GAME", GAME_CHOICES)),
             self._face,
             self._pick_face,
         )
-        faces.pack_start(face_row, False, False, 0)
         footer.pack_start(faces, False, False, 0)
 
         tools = Gtk.Box(spacing=8)

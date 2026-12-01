@@ -34,7 +34,19 @@ def normalize_todos(raw):
 DIR = Path.home() / ".config" / "phone-screen"
 PATH = DIR / "settings.json"
 
-FACES = ("orbit", "stack", "hands", "sweep", "hue", "blocks")
+FACES = (
+    "orbit",
+    "stack",
+    "hands",
+    "sweep",
+    "hue",
+    "blocks",
+    "arcade",
+    "radar",
+    "pixel",
+    "boss",
+    "lap",
+)
 
 DEFAULTS = {
     "resolution": "2400x1080",
