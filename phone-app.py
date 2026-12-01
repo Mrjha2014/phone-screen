@@ -222,16 +222,6 @@ def load_clock():
     return module
 
 
-def format_wait(seconds):
-    seconds = int(max(0, seconds))
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes, rem = divmod(seconds, 60)
-    if rem == 0:
-        return f"{minutes}m"
-    return f"{minutes}m {rem}s"
-
-
 def nearest_idle(seconds):
     values = [item[0] for item in IDLE_CHOICES]
     return min(values, key=lambda item: abs(item - int(seconds)))
@@ -432,6 +422,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._hold = None
         self._bright_hold = 0
         self._default_bright = self.settings.get("brightness")
+        self._phone_guard = False
+        self._phone_hold = 0
         self._external = False
         self._pulse_n = 0
         self._placed = False
@@ -485,11 +477,9 @@ class ControlWindow(Gtk.ApplicationWindow):
         status.pack_start(self.dot, False, False, 0)
         status.pack_start(self.state_label, False, False, 0)
         titles.pack_start(status, False, False, 0)
-        self.detail_label = Gtk.Label(label="Plug the phone in, then start.", xalign=0)
-        self.detail_label.set_xalign(0)
-        self.detail_label.set_halign(Gtk.Align.START)
-        self.detail_label.get_style_context().add_class("detail")
-        titles.pack_start(self.detail_label, False, False, 0)
+        facts = self._build_phone_facts()
+        facts.set_margin_top(8)
+        titles.pack_start(facts, False, False, 0)
         header.pack_start(titles, True, True, 0)
 
         self.primary = Gtk.Button(label="Start")
@@ -500,6 +490,60 @@ class ControlWindow(Gtk.ApplicationWindow):
         header.pack_start(self.primary, False, False, 0)
         return header
 
+    def _fact(self, caption):
+        box = Gtk.Box(spacing=8)
+        box.pack_start(kicker(caption), False, False, 0)
+        value = Gtk.Label(label="—", xalign=0)
+        value.get_style_context().add_class("quiet")
+        value.set_ellipsize(Pango.EllipsizeMode.END)
+        value.set_max_width_chars(28)
+        box.pack_start(value, False, False, 0)
+        return box, value
+
+    def _build_phone_facts(self):
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        info = Gtk.Box(spacing=22)
+        battery, self._battery_label = self._fact("BATTERY")
+        sim, self._sim_label = self._fact("SIM")
+        info.pack_start(battery, False, False, 0)
+        info.pack_start(sim, False, False, 0)
+        column.pack_start(info, False, False, 0)
+
+        controls = Gtk.Box(spacing=8)
+        sound_name = kicker("SOUND")
+        sound_name.set_valign(Gtk.Align.CENTER)
+        controls.pack_start(sound_name, False, False, 0)
+        sound_row, self._sound_chips, _choose_sound = choice_row(
+            (("Ring", "2"), ("Vibrate", "1"), ("Silent", "0")),
+            None,
+            self._pick_sound,
+        )
+        controls.pack_start(sound_row, False, False, 0)
+        gap = Gtk.Box()
+        gap.set_size_request(12, -1)
+        controls.pack_start(gap, False, False, 0)
+        dnd_name = kicker("DND")
+        dnd_name.set_valign(Gtk.Align.CENTER)
+        controls.pack_start(dnd_name, False, False, 0)
+        self.dnd = Gtk.Switch()
+        self.dnd.set_valign(Gtk.Align.CENTER)
+        self.dnd.connect("notify::active", self._on_dnd)
+        controls.pack_start(self.dnd, False, False, 0)
+        column.pack_start(controls, False, False, 0)
+        return column
+
+    def _pick_sound(self, value):
+        if self._loading or self._phone_guard:
+            return
+        self._phone_hold = time.monotonic() + 1.6
+        self.session.set_ringer(value)
+
+    def _on_dnd(self, switch, *_args):
+        if self._loading or self._phone_guard:
+            return
+        self._phone_hold = time.monotonic() + 1.6
+        self.session.set_dnd(switch.get_active())
+
     def _build_left(self):
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         left.pack_start(self._build_stage(), True, True, 0)
@@ -509,7 +553,7 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _build_stage(self):
         self.stage = Gtk.EventBox()
         self.stage.get_style_context().add_class("stage")
-        self.stage.set_size_request(420, 180)
+        self.stage.set_size_request(420, 124)
         self.preview = Gtk.Image()
         frame = Gtk.ScrolledWindow()
         frame.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
@@ -1048,17 +1092,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         if payload is None:
             payload = self.session.snapshot()
         state = payload["state"]
-        detail = payload["detail"]
-        if state == "running" and not payload["pointer"] and not payload["idle"]:
-            remain = int(self._idle_secs - (time.monotonic() - payload["left_at"]))
-            if remain >= 0:
-                detail = f"Idle in {format_wait(remain)}"
-        elif state == "running" and payload["pointer"]:
-            detail = "Pointer is on the phone"
         if state == "stopped":
             self._external = engine._krfb_alive()
-            if self._external:
-                detail = "Stop it, then start from here."
         titles = {
             "stopped": "Already on" if self._external else "Off",
             "starting": "Starting",
@@ -1073,7 +1108,6 @@ class ControlWindow(Gtk.ApplicationWindow):
             self._set_dot("live")
         else:
             self._set_dot("off")
-        self.detail_label.set_text(detail)
 
         context = self.primary.get_style_context()
         context.remove_class("primary")
@@ -1115,6 +1149,18 @@ class ControlWindow(Gtk.ApplicationWindow):
             self.bright_value.set_text(self._bright_text(chosen))
         elif bright is None and not self._default_bright and time.monotonic() >= self._bright_hold:
             self.bright_value.set_text("—")
+        phone = payload.get("phone") or {}
+        if phone:
+            self._battery_label.set_text(phone.get("battery") or "—")
+            self._sim_label.set_text(phone.get("sim") or "—")
+            if time.monotonic() >= self._phone_hold:
+                ringer = str(phone.get("ringer") or "")
+                self._phone_guard = True
+                if ringer in ("0", "1", "2"):
+                    for chip in self._sound_chips:
+                        chip.mark(chip.value == ringer)
+                self.dnd.set_active(bool(phone.get("dnd")))
+                self._phone_guard = False
 
     def _draw_preview(self):
         try:
@@ -1141,7 +1187,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._paint()
         if self.get_visible() and self._pulse_n % 2 == 0:
             self._draw_preview()
-        if self._pulse_n % 12 == 0:
+        if self._pulse_n == 1 or self._pulse_n % 12 == 0:
             self.session.poll_brightness()
         return True
 

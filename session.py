@@ -12,6 +12,99 @@ import gi
 gi.require_version("GLib", "2.0")
 from gi.repository import GLib
 
+PHONE_SHELL = (
+    "echo __BATTERY__; dumpsys battery; "
+    "echo __RING__; settings get system ringer_mode; "
+    "echo __ZEN__; settings get global zen_mode; "
+    "echo __SIM__; getprop gsm.sim.operator.alpha; "
+    "echo __NET__; getprop gsm.network.type; "
+    "echo __STATE__; getprop gsm.sim.state"
+)
+
+RADIO = {
+    "NR_SA": "5G",
+    "NR_NSA": "5G",
+    "NR": "5G",
+    "LTE": "4G",
+    "LTE_CA": "4G",
+    "HSPAP": "3G",
+    "HSPA": "3G",
+    "UMTS": "3G",
+    "EVDO": "3G",
+    "EDGE": "2G",
+    "GPRS": "2G",
+    "GSM": "2G",
+}
+RING = {"0": "Silent", "1": "Vibrate", "2": "Ring"}
+RING_CMD = {"0": "SILENT", "1": "VIBRATE", "2": "NORMAL"}
+
+
+def _section(text, name):
+    marker = f"__{name}__"
+    if marker not in text:
+        return ""
+    chunk = text.split(marker, 1)[1]
+    for other in ("__BATTERY__", "__RING__", "__ZEN__", "__SIM__", "__NET__", "__STATE__"):
+        if other != marker and other in chunk:
+            chunk = chunk.split(other, 1)[0]
+    return chunk.strip()
+
+
+def _field(text, key):
+    prefix = key + ":"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            return stripped.split(":", 1)[1].strip()
+    return ""
+
+
+def parse_phone(text):
+    """Battery percent, SIM lines, and the ring / vibrate / silent profile."""
+    if "__BATTERY__" not in text:
+        return None
+    battery = _section(text, "BATTERY")
+    try:
+        level = int(_field(battery, "level"))
+        scale = int(_field(battery, "scale") or "100")
+    except ValueError:
+        return None
+    percent = int(round(100 * level / scale)) if scale else level
+    status = _field(battery, "status")
+    if status == "2" and percent < 100:
+        battery_text = f"{percent}% · Charging"
+    else:
+        battery_text = f"{percent}%"
+
+    names = [part.strip() for part in _section(text, "SIM").split(",")]
+    nets = [part.strip() for part in _section(text, "NET").split(",")]
+    states = [part.strip() for part in _section(text, "STATE").split(",")]
+    count = max(len(names), len(nets), len(states))
+    sims = []
+    for index in range(count):
+        state = states[index] if index < len(states) else ""
+        if state in ("ABSENT", "NOT_READY", "UNKNOWN"):
+            sims.append("No SIM")
+            continue
+        if not state and index >= len(names):
+            continue
+        name = names[index] if index < len(names) and names[index] else f"SIM {index + 1}"
+        kind = RADIO.get(nets[index] if index < len(nets) else "", "")
+        sims.append(f"{name} {kind}".strip())
+    sim_text = "  ·  ".join(part for part in sims if part) or "—"
+
+    ringer = _section(text, "RING").splitlines()[-1].strip() if _section(text, "RING") else ""
+    zen = _section(text, "ZEN").splitlines()[-1].strip() if _section(text, "ZEN") else "0"
+    if ringer not in RING:
+        ringer = ""
+    return {
+        "battery": battery_text,
+        "sim": sim_text,
+        "ringer": ringer,
+        "dnd": zen not in ("", "0"),
+    }
+
+
 ROOT = Path(__file__).resolve().parent
 WATCH_JS = ROOT / "phonewatch.js"
 CLOCK_PY = ROOT / "phone-clock.py"
@@ -43,6 +136,7 @@ class Session:
         self._state = "stopped"
         self._detail = "Display is off"
         self._last_bright = None
+        self._phone = None
         self._gen = 0
         self._cancel = threading.Event()
         self._lock = threading.Lock()
@@ -69,6 +163,7 @@ class Session:
             "brightness": self._last_bright,
             "bright_max": self.bright_max,
             "saved": self.saved_bright,
+            "phone": self._phone,
             "running": self.running,
             "left_at": self.left_at,
         }
@@ -127,6 +222,15 @@ class Session:
     def set_brightness(self, value):
         value = int(value)
         threading.Thread(target=self._brightness_work, args=(value,), daemon=True).start()
+
+    def set_ringer(self, mode):
+        mode = str(mode)
+        if mode not in RING_CMD:
+            return
+        threading.Thread(target=self._ringer_work, args=(mode,), daemon=True).start()
+
+    def set_dnd(self, enabled):
+        threading.Thread(target=self._dnd_work, args=(bool(enabled),), daemon=True).start()
 
     def poll_brightness(self):
         if self._polling:
@@ -613,16 +717,35 @@ class Session:
             self._write_bright(value)
         self._push()
 
+    def _ringer_work(self, mode):
+        self._adb("shell", "cmd", "audio", "set-ringer-mode", RING_CMD[mode])
+        self._adb("shell", "settings", "put", "system", "ringer_mode", mode)
+        self._read_phone()
+        self._push()
+
+    def _dnd_work(self, enabled):
+        self._adb("shell", "cmd", "notification", "set_dnd", "on" if enabled else "off")
+        self._read_phone()
+        self._push()
+
+    def _read_phone(self):
+        code, out = self._adb("shell", PHONE_SHELL, timeout=8)
+        if code != 0:
+            return
+        parsed = parse_phone(out)
+        if parsed is not None:
+            self._phone = parsed
+
     def _poll_work(self):
         try:
             self._read_bright_max()
             value = self._bright_value()
-            if value is None:
-                return
-            self._last_bright = value
-            if self.running and self.pointer_on and value > 30 and self._dimmed_to is None:
-                self.saved_bright = value
-                self._write_bright(value)
+            if value is not None:
+                self._last_bright = value
+                if self.running and self.pointer_on and value > 30 and self._dimmed_to is None:
+                    self.saved_bright = value
+                    self._write_bright(value)
+            self._read_phone()
             self._push()
         finally:
             self._polling = False
