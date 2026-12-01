@@ -46,7 +46,7 @@
   "phone_lock": true,
   "autostart": true,
   "hour12": false,
-  "face": "orbit",
+  "face": "arcade",
   "faces": [
     {
       "id": "orbit",
@@ -175,7 +175,7 @@
     }
   ],
   "window_width": 960,
-  "window_height": 660,
+  "window_height": 651,
   "motion": "points",
   "motions": [
     {

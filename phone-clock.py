@@ -364,6 +364,9 @@ def motion_offset(t, span_x, span_y):
     return drift(t, span_x), drift(t * 0.73 + 18.0, span_y)
 
 
+_with_reading = {"on": False}
+
+
 def place(t, width, height, group_w, group_h, pad):
     span_x = max(width - group_w - pad * 2, 0)
     span_y = max(height - group_h - pad * 2, 0)
@@ -371,10 +374,21 @@ def place(t, width, height, group_w, group_h, pad):
     return pad + x, pad + y
 
 
+def _temperature_text():
+    report = weather_report()
+    if not report or report.get("temperature") is None:
+        return None
+    return f"{round(float(report['temperature']))}°"
+
+
 def caption_text(now, hour12):
     text = f"{now.strftime('%A').upper()}  ·  {now.day} {now.strftime('%B').upper()}"
     if hour12:
         text += f"  ·  {now.strftime('%p')}"
+    if _with_reading["on"]:
+        reading = _temperature_text()
+        if reading:
+            text += f"  ·  {reading}"
     return text
 
 
@@ -1458,135 +1472,165 @@ def weather_scene(report):
     return "cloud", label, (186, 196, 210, 255)
 
 
-def _wash(draw, width, top, height, color):
-    draw.rectangle((0, top, width, height), fill=color)
+def _mix(a, b, u):
+    return tuple(int(a[i] + (b[i] - a[i]) * u) for i in range(3)) + (255,)
 
 
-def _sun(draw, width, top, band, t, scale):
-    cx = width * 0.5
-    cy = top + band * 0.52
-    radius = max(8, band * 0.16)
-    for grow, alpha in ((2.4, 36), (1.7, 70), (1.15, 255)):
-        r = radius * grow
-        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 176, 64, alpha))
-    spin = t * 0.6
-    reach = radius * 2.15
-    ray = max(2, int(round(2.2 * scale)))
-    for step in range(12):
-        angle = spin + step * math.pi / 6
+def _sky(draw, width, height, top, bottom):
+    steps = 36
+    for index in range(steps):
+        y0 = int(height * index / steps)
+        y1 = int(height * (index + 1) / steps) + 1
+        draw.rectangle((0, y0, width, y1), fill=_mix(top, bottom, index / (steps - 1)))
+
+
+def _soft_disc(image, cx, cy, radius, rgb, peak=255):
+    layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    rings = 14
+    for index in range(rings, 0, -1):
+        radius_at = radius * index / rings
+        alpha = int(peak * ((rings - index + 1) / rings) ** 1.7)
+        draw.ellipse(
+            (cx - radius_at, cy - radius_at, cx + radius_at, cy + radius_at),
+            fill=rgb + (max(6, min(255, alpha)),),
+        )
+    image.alpha_composite(layer)
+
+
+def _rays(draw, cx, cy, inner, outer, t, color, width):
+    for index in range(16):
+        angle = t * 0.12 + index * (math.pi * 2) / 16
+        reach = outer * (0.72 if index % 2 else 1.0)
         draw.line(
             (
-                cx + math.cos(angle) * radius * 1.35,
-                cy + math.sin(angle) * radius * 1.35,
+                cx + math.cos(angle) * inner,
+                cy + math.sin(angle) * inner,
                 cx + math.cos(angle) * reach,
                 cy + math.sin(angle) * reach,
             ),
-            fill=(255, 210, 120, 255),
-            width=ray,
+            fill=color,
+            width=width,
         )
 
 
-def _moon(draw, width, top, band, t, scale):
-    drift = math.sin(t * 0.5) * 10 * scale
-    cx = width * 0.5 + drift
-    cy = top + band * 0.52
-    radius = max(8, band * 0.18)
-    glow = radius * (1.7 + 0.08 * math.sin(t * 1.4))
-    draw.ellipse((cx - glow, cy - glow, cx + glow, cy + glow), fill=(150, 170, 210, 48))
-    for index in range(9):
-        phase = t * 0.8 + index
-        span = max(int(width - 20), 1)
-        sx = (index * 83 + 18 + math.sin(phase) * 16 * scale) % span + 8
-        sy = top + 8 * scale + ((index * 29 + math.cos(phase) * 8 * scale) % max(band * 0.72, 1))
-        twinkle = 80 + int(160 * (0.5 + 0.5 * math.sin(t * 2.6 + index)))
-        dot = max(2.0, (2.2 + (index % 3)) * scale * 0.7)
-        draw.ellipse((sx - dot, sy - dot, sx + dot, sy + dot), fill=(230, 236, 248, twinkle))
-    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=(214, 224, 240, 255))
-    cut = radius * 0.86
-    draw.ellipse((cx - radius * 0.15, cy - cut, cx + radius * 1.45, cy + cut), fill=(8, 12, 28, 255))
+def _cloud(image, cx, cy, scale, rgb, alpha):
+    layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    blobs = (
+        (-1.05, 0.22, 0.62, 0.36),
+        (-0.42, -0.12, 0.5, 0.46),
+        (0.22, -0.02, 0.68, 0.44),
+        (0.86, 0.2, 0.46, 0.32),
+        (-0.08, 0.3, 1.15, 0.3),
+    )
+    fill = rgb + (alpha,)
+    for dx, dy, rx, ry in blobs:
+        draw.ellipse(
+            (cx + (dx - rx) * scale, cy + (dy - ry) * scale, cx + (dx + rx) * scale, cy + (dy + ry) * scale),
+            fill=fill,
+        )
+    image.alpha_composite(layer)
 
 
-def _cloud_blob(draw, cx, cy, scale, fill):
-    rx = 34 * scale
-    ry = 16 * scale
-    draw.ellipse((cx - rx, cy - ry * 0.4, cx + rx * 0.2, cy + ry), fill=fill)
-    draw.ellipse((cx - rx * 0.2, cy - ry * 1.3, cx + rx, cy + ry * 0.7), fill=fill)
+def _drift(t, width, speed, phase, size):
+    span = width + size * 2
+    return ((t * speed + phase) % span) - size
 
 
-def _clouds(draw, width, top, band, t, scale, fill):
-    cy = top + band * 0.55
-    travel = (t * 22 * scale) % (width + 120 * scale)
-    _cloud_blob(draw, travel - 60 * scale, cy, scale, fill)
-    _cloud_blob(draw, travel - width * 0.45, cy + 6 * scale, scale * 0.75, fill)
+def _stars(draw, width, height, t, scale):
+    picker = random.Random(11)
+    for index in range(28):
+        x = picker.randrange(max(width, 1))
+        y = picker.randrange(max(int(height * 0.8), 1))
+        size = 0.7 + (index % 5) * 0.4
+        twinkle = 0.4 + 0.6 * (0.5 + 0.5 * math.sin(t * (1.1 + (index % 4) * 0.25) + index))
+        alpha = int(70 + 170 * twinkle)
+        radius = max(0.7, size * scale * 0.65)
+        color = (228, 234, 244, alpha)
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=color)
+        if index % 7 == 0:
+            arm = radius * 3.4
+            faint = (228, 234, 244, alpha // 2)
+            draw.line((x - arm, y, x + arm, y), fill=faint, width=1)
+            draw.line((x, y - arm, x, y + arm), fill=faint, width=1)
 
 
-def _falling(draw, width, top, band, t, count, speed, length, color, thick, slant):
-    span = band + length
+def _crescent(image, cx, cy, radius):
+    layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=(224, 230, 240, 255))
+    cut = radius * 0.9
+    draw.ellipse((cx - radius * 0.08, cy - cut, cx + radius * 1.5, cy + cut), fill=(0, 0, 0, 0))
+    image.alpha_composite(layer)
+
+
+def _rain(draw, width, height, t, scale, heavy=False):
+    count = max(28, width // (14 if heavy else 26))
     for index in range(count):
-        x = (index * 67 + 11) % max(width, 1)
-        phase = (index * 0.37) % 1.0
-        y = top - length + ((t * speed + phase) % 1.0) * span
-        draw.line((x, y, x - length * slant, y + length), fill=color, width=thick)
+        depth = index % 3
+        length = (12 + depth * 11) * scale * (1.35 if heavy else 1)
+        speed = (1.15 if heavy else 0.85) + depth * 0.28
+        x = (index * 97 + 19) % max(width, 1)
+        y = -length + ((t * speed + (index * 0.173) % 1) % 1) * (height + length)
+        slant = length * (0.28 if heavy else 0.16)
+        alpha = 70 + depth * 55
+        color = (150, 178, 204, alpha) if heavy else (176, 204, 222, alpha)
+        draw.line((x, y, x - slant, y + length), fill=color, width=1 if depth == 0 else max(1, int(scale)))
 
 
-def _snow(draw, width, top, band, t, scale):
-    count = max(10, width // 36)
+def _snow(draw, width, height, t, scale):
+    count = max(18, width // 32)
     for index in range(count):
-        phase = (index * 0.29) % 1.0
-        y = top + ((t * 0.18 + phase) % 1.0) * band
-        sway = math.sin(t * 1.3 + index) * 10 * scale
-        x = (index * 53 + sway) % max(width, 1)
-        dot = max(1.4, (2.2 + (index % 3)) * scale * 0.45)
-        draw.ellipse((x - dot, y - dot, x + dot, y + dot), fill=(236, 242, 248, 230))
+        depth = index % 3
+        phase = (index * 0.217) % 1
+        y = ((t * (0.08 + depth * 0.035) + phase) % 1) * height
+        sway = math.sin(t * 0.7 + index) * (8 + depth * 4) * scale
+        x = (index * 61 + sway) % max(width, 1)
+        radius = max(0.8, (1.1 + depth * 0.9) * scale * 0.55)
+        draw.ellipse(
+            (x - radius, y - radius, x + radius, y + radius),
+            fill=(236, 240, 244, 150 + depth * 35),
+        )
 
 
-def _fog(draw, width, top, band, t, scale):
-    for index in range(5):
-        y = top + (index + 0.7) * band / 5
-        shift = math.sin(t * 0.4 + index) * 18 * scale
-        inset = (index % 2) * 24 * scale
+def _mist(image, t, scale):
+    width, height = image.size
+    layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    for index in range(8):
+        y = (index + 0.35) * height / 8 + math.sin(t * 0.22 + index) * 10 * scale
+        thick = height * (0.07 + (index % 3) * 0.012)
+        shift = math.sin(t * 0.16 + index * 0.8) * 28 * scale
+        draw.rectangle((shift, y, width + shift, y + thick), fill=(206, 210, 212, 28 + (index % 4) * 10))
+    image.alpha_composite(layer)
+
+
+def _gusts(draw, width, height, t, scale):
+    for index in range(11):
+        y = (index + 0.5) * height / 11 + math.sin(t * 0.6 + index) * 5 * scale
+        span = (80 + (index % 4) * 55) * scale
+        x = ((t * (46 + index * 12) + index * 150) % (width + span)) - span
+        alpha = 60 + (index % 3) * 35
+        draw.line((x, y, x + span, y - 3 * scale), fill=(186, 202, 198, alpha), width=max(1, int(round(1.3 * scale))))
         draw.line(
-            (inset + shift, y, width - inset + shift, y),
-            fill=(190, 194, 198, 110),
-            width=max(3, int(round(7 * scale))),
+            (x + span * 0.7, y - 2 * scale, x + span, y - 3 * scale),
+            fill=(232, 238, 234, min(255, alpha + 50)),
+            width=max(1, int(round(scale))),
         )
 
 
-def _wind(draw, width, top, band, t, scale):
-    rows = 6
-    for index in range(rows):
-        y = top + (index + 0.55) * band / rows
-        span = (70 + (index % 3) * 46) * scale
-        speed = 70 + index * 18
-        x = ((t * speed + index * 130) % (width + span)) - span
-        color = (150, 214, 186, 230) if index % 2 == 0 else (176, 214, 236, 210)
-        draw.line((x, y, x + span, y), fill=color, width=max(2, int(round(2.4 * scale))))
-
-
-def _bolt(draw, x, top, band, scale, color, width):
-    """A jagged strike from the top of the weather band to the bottom."""
-    jag = 16 * scale
-    y0 = top + band * 0.02
-    y1 = top + band * 0.22
-    y2 = top + band * 0.46
-    y3 = top + band * 0.70
-    y4 = top + band * 0.96
-    spine = [
-        (x, y0),
-        (x - jag, y1),
-        (x + jag * 0.35, y1),
-        (x - jag * 1.15, y2),
-        (x + jag * 0.2, y2),
-        (x - jag * 0.7, y3),
-        (x + jag * 0.1, y4),
-    ]
+def _bolt(draw, x, height, scale, color, width):
+    jag = max(18 * scale, height * 0.03)
+    marks = (0.02, 0.2, 0.38, 0.55, 0.74, 0.96)
+    spine = []
+    for index, mark in enumerate(marks):
+        side = -1 if index % 2 else 1
+        spine.append((x + side * jag * (0.35 if index % 3 else 1), height * mark))
     draw.line(spine, fill=color, width=width)
+    fork = spine[3]
     draw.line(
-        [
-            spine[3],
-            (x - jag * 2.1, y3),
-            (x - jag * 1.5, y4),
-        ],
+        [fork, (fork[0] - jag * 1.3, height * 0.74), (fork[0] - jag * 0.7, height * 0.96)],
         fill=color,
         width=max(1, width - 1),
     )
@@ -1595,70 +1639,70 @@ def _bolt(draw, x, top, band, scale, color, width):
 def paint_weather(image, t):
     """Animated weather across the whole frame, behind the clock."""
     width, height = image.size
-    top = 0
-    band = height
     scale = max(0.35, height / 540.0)
     report = weather_report()
-    kind, label, color = weather_scene(report)
+    kind = weather_scene(report)[0]
     draw = ImageDraw.Draw(image)
-    grounds = {
-        "sun": (36, 18, 6, 255),
-        "moon": (8, 12, 28, 255),
-        "fair": (28, 18, 8, 255),
-        "cloud": (14, 16, 22, 255),
-        "fog": (20, 20, 22, 255),
-        "drizzle": (6, 14, 24, 255),
-        "rain": (4, 12, 26, 255),
-        "snow": (12, 14, 20, 255),
-        "storm": (3, 4, 14, 255),
-        "wind": (6, 16, 14, 255),
+    skies = {
+        "sun": ((16, 9, 6), (58, 30, 12)),
+        "moon": ((3, 5, 12), (14, 20, 36)),
+        "fair": ((14, 10, 8), (46, 30, 16)),
+        "cloud": ((11, 13, 18), (30, 34, 42)),
+        "fog": ((16, 17, 18), (34, 35, 36)),
+        "drizzle": ((7, 11, 16), (16, 26, 36)),
+        "rain": ((5, 9, 14), (12, 22, 34)),
+        "snow": ((9, 11, 16), (24, 28, 34)),
+        "storm": ((2, 3, 8), (7, 9, 16)),
+        "wind": ((7, 11, 12), (14, 24, 22)),
+        "wait": ((8, 8, 8), (16, 16, 16)),
     }
-    if kind in grounds:
-        _wash(draw, width, top, height, grounds[kind])
+    top, bottom = skies.get(kind, skies["wait"])
+    _sky(draw, width, height, top, bottom)
     if kind == "sun":
-        _sun(draw, width, top, band, t, scale)
+        cx, cy = width * 0.68, height * 0.3
+        radius = max(18, height * 0.11)
+        _rays(draw, cx, cy, radius * 1.25, radius * 2.5, t, (255, 196, 110, 180), max(2, int(round(2 * scale))))
+        _soft_disc(image, cx, cy, radius * 2.1, (255, 170, 70), peak=90)
+        _soft_disc(image, cx, cy, radius, (255, 214, 140), peak=255)
     elif kind == "moon":
-        _moon(draw, width, top, band, t, scale)
+        _stars(draw, width, height, t, scale)
+        cx, cy = width * 0.7, height * 0.28
+        radius = max(16, height * 0.1)
+        _soft_disc(image, cx, cy, radius * 2.4, (150, 170, 210), peak=56)
+        _crescent(image, cx, cy, radius)
     elif kind == "fair":
-        _sun(draw, width * 0.72, top, band, t, scale)
-        _clouds(draw, width, top, band, t, scale, (196, 204, 214, 230))
+        cx, cy = width * 0.74, height * 0.26
+        radius = max(14, height * 0.08)
+        _rays(draw, cx, cy, radius * 1.2, radius * 2.1, t, (255, 196, 120, 150), max(2, int(round(1.6 * scale))))
+        _soft_disc(image, cx, cy, radius, (255, 206, 130), peak=255)
+        _cloud(image, _drift(t, width, 18 * scale, 40, 90 * scale), height * 0.62, 78 * scale, (214, 206, 196), 200)
     elif kind == "cloud":
-        _clouds(draw, width, top, band, t, scale, (176, 186, 198, 240))
-        _clouds(draw, width, top + band * 0.08, band, t * 0.6 + 4, scale * 0.8, (140, 152, 168, 200))
+        _cloud(image, _drift(t, width, 14 * scale, 0, 110 * scale), height * 0.28, 100 * scale, (186, 194, 204), 210)
+        _cloud(image, _drift(t, width, 22 * scale, 280, 80 * scale), height * 0.52, 72 * scale, (150, 160, 172), 170)
+        _cloud(image, _drift(t, width, 10 * scale, 520, 130 * scale), height * 0.74, 120 * scale, (120, 130, 142), 140)
     elif kind == "fog":
-        _fog(draw, width, top, band, t, scale)
+        _mist(image, t, scale)
     elif kind == "drizzle":
-        _falling(draw, width, top, band, t, max(8, width // 48), 0.85, 10 * scale, (176, 210, 230, 210), 1, 0.25)
+        _rain(draw, width, height, t, scale, heavy=False)
     elif kind == "rain":
-        _falling(draw, width, top, band, t, max(14, width // 28), 1.35, 22 * scale, (110, 176, 230, 235), max(1, int(scale)), 0.18)
+        _rain(draw, width, height, t * 1.15, scale, heavy=True)
     elif kind == "snow":
-        _snow(draw, width, top, band, t, scale)
+        _snow(draw, width, height, t, scale)
     elif kind == "storm":
-        _falling(
-            draw, width, top, band, t,
-            max(18, width // 18), 1.8, 28 * scale,
-            (70, 110, 180, 220), max(1, int(round(scale))), 0.28,
-        )
-        beat = t % 1.5
-        strike = beat < 0.42 or 0.58 < beat < 0.78
-        if strike:
-            hot = beat < 0.10 or 0.58 < beat < 0.70
-            if hot:
+        _cloud(image, _drift(t, width, 12 * scale, 30, 140 * scale), height * 0.2, 130 * scale, (28, 34, 48), 220)
+        _rain(draw, width, height, t, scale, heavy=True)
+        beat = t % 3.6
+        if beat < 0.38:
+            if beat < 0.1:
                 flash = Image.new("RGBA", image.size, (0, 0, 0, 0))
-                ImageDraw.Draw(flash).rectangle((0, top, width, height), fill=(214, 226, 255, 150))
+                ImageDraw.Draw(flash).rectangle((0, 0, width, height), fill=(198, 214, 245, 48))
                 image.alpha_composite(flash)
-            anchor = width * (0.34 if beat < 0.5 else 0.66)
-            thick = max(3, int(round(5 * scale)))
-            _bolt(draw, anchor, top, band, scale, (150, 186, 255, 255), thick + 3)
-            _bolt(draw, anchor, top, band, scale, (255, 255, 255, 255), max(2, thick - 1))
+            anchor = width * (0.36 if beat < 0.2 else 0.64)
+            thick = max(2, int(round(4 * scale)))
+            _bolt(draw, anchor, height, scale, (150, 186, 255, 255), thick + 2)
+            _bolt(draw, anchor, height, scale, (255, 255, 255, 255), max(1, thick - 1))
     elif kind == "wind":
-        _wind(draw, width, top, band, t, scale)
-    temp = None if not report else report.get("temperature")
-    caption = label if temp is None else f"{label}  {round(float(temp))}°"
-    face = font(max(12, 15 * scale), 560)
-    box = face.getbbox(caption, anchor="lt")
-    draw.text((18 * scale, height - (box[3] - box[1]) - 16 * scale), caption, font=face, fill=color)
-
+        _gusts(draw, width, height, t, scale)
 
 def _weather_behind(clock, t):
     """Full-screen weather, with the clock figures kept on top."""
@@ -1677,6 +1721,7 @@ def render_clock(width, height, now, t, style=None):
     apply_motion(style)
     if _motion["id"] == "points" and not point_phase(t)[1]:
         return Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    _with_reading["on"] = style.get("theme") == "weather"
     face = style.get("face") or "orbit"
     hour12 = bool(style.get("hour12", False))
     render = RENDERERS.get(face)
@@ -1684,6 +1729,7 @@ def render_clock(width, height, now, t, style=None):
         image = render(width, height, now, t, hour12)
         if style.get("theme") == "weather":
             image = _weather_behind(image, t)
+        _with_reading["on"] = False
         draw_tasks(image, style.get("todos"))
         return image
     show_ring = True
@@ -1712,6 +1758,10 @@ def render_clock(width, height, now, t, style=None):
         parts.append(f"{now.strftime('%A').upper()}  ·  {now.day} {now.strftime('%B').upper()}")
     if hour12:
         parts.append(now.strftime("%p"))
+    if _with_reading["on"]:
+        reading = _temperature_text()
+        if reading:
+            parts.append(reading)
     date = "   ·   ".join(parts)
 
     cell = max(time_face.getlength(ch) for ch in "0123456789")
@@ -1843,6 +1893,7 @@ def render_clock(width, height, now, t, style=None):
 
     if style.get("theme") == "weather":
         image = _weather_behind(image, t)
+    _with_reading["on"] = False
     draw_tasks(image, style.get("todos"))
     return image
 
