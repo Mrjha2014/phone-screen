@@ -24,6 +24,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from settings import clock_style
@@ -1472,30 +1473,59 @@ def weather_scene(report):
     return "cloud", label, (186, 196, 210, 255)
 
 
-def _mix(a, b, u):
-    return tuple(int(a[i] + (b[i] - a[i]) * u) for i in range(3)) + (255,)
+_skies = {}
+_BAYER = np.array(
+    (
+        (0, 8, 2, 10),
+        (12, 4, 14, 6),
+        (3, 11, 1, 9),
+        (15, 7, 13, 5),
+    ),
+    dtype=np.float32,
+)
 
 
-def _sky(draw, width, height, top, bottom):
-    steps = 36
-    for index in range(steps):
-        y0 = int(height * index / steps)
-        y1 = int(height * (index + 1) / steps) + 1
-        draw.rectangle((0, y0, width, y1), fill=_mix(top, bottom, index / (steps - 1)))
+def _sky_layer(width, height, top, bottom):
+    """One pixel per step, with a light dither so an AMOLED panel does not band."""
+    key = (width, height, top, bottom)
+    cached = _skies.get(key)
+    if cached is not None:
+        return cached
+    reps_y = (height + 3) // 4
+    reps_x = (width + 3) // 4
+    thresh = (np.tile(_BAYER, (reps_y, reps_x))[:height, :width] / 16.0) - 0.5
+    ramp = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
+    channels = []
+    for index in range(3):
+        value = top[index] + (bottom[index] - top[index]) * ramp + thresh
+        channels.append(np.clip(np.rint(value), 0, 255).astype(np.uint8))
+    layer = Image.fromarray(np.dstack(channels), "RGB").convert("RGBA")
+    if len(_skies) > 6:
+        _skies.clear()
+    _skies[key] = layer
+    return layer
 
 
 def _soft_disc(image, cx, cy, radius, rgb, peak=255):
-    layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-    rings = 14
-    for index in range(rings, 0, -1):
-        radius_at = radius * index / rings
-        alpha = int(peak * ((rings - index + 1) / rings) ** 1.7)
-        draw.ellipse(
-            (cx - radius_at, cy - radius_at, cx + radius_at, cy + radius_at),
-            fill=rgb + (max(6, min(255, alpha)),),
-        )
-    image.alpha_composite(layer)
+    reach = int(math.ceil(radius)) + 1
+    width, height = image.size
+    x0 = max(int(cx) - reach, 0)
+    y0 = max(int(cy) - reach, 0)
+    x1 = min(int(cx) + reach + 1, width)
+    y1 = min(int(cy) + reach + 1, height)
+    if x1 <= x0 or y1 <= y0 or radius <= 0:
+        return
+    ys, xs = np.mgrid[y0:y1, x0:x1]
+    dist = np.hypot(xs - cx, ys - cy) / radius
+    alpha = np.clip(np.rint(np.clip(1.0 - dist, 0, 1) ** 1.7 * peak), 0, 255).astype(np.uint8)
+    if not alpha.any():
+        return
+    layer = np.empty((y1 - y0, x1 - x0, 4), dtype=np.uint8)
+    layer[..., 0] = rgb[0]
+    layer[..., 1] = rgb[1]
+    layer[..., 2] = rgb[2]
+    layer[..., 3] = alpha
+    image.alpha_composite(Image.fromarray(layer, "RGBA"), (x0, y0))
 
 
 def _rays(draw, cx, cy, inner, outer, t, color, width):
@@ -1659,7 +1689,7 @@ def paint_weather(image, t):
         "wait": ((8, 8, 8), (16, 16, 16)),
     }
     top, bottom = skies.get(kind, skies["wait"])
-    _sky(draw, width, height, top, bottom)
+    image.paste(_sky_layer(width, height, top, bottom), (0, 0))
     if kind == "sun":
         radius = max(18, height * 0.11)
         cx = radius * 2.4 + drift(t + 90, max(width - radius * 4.8, 1))
@@ -1725,6 +1755,10 @@ def render_clock(width, height, now, t, style=None):
         style = clock_style()
     apply_motion(style)
     if _motion["id"] == "points" and not point_phase(t)[1]:
+        if style.get("theme") == "weather":
+            image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+            paint_weather(image, t)
+            return image
         return Image.new("RGBA", (width, height), (0, 0, 0, 255))
     _with_reading["on"] = style.get("theme") == "weather"
     face = style.get("face") or "orbit"

@@ -43,10 +43,10 @@
   ],
   "clock": true,
   "stay_awake": true,
-  "phone_lock": true,
+  "phone_lock": false,
   "autostart": true,
   "hour12": false,
-  "face": "arcade",
+  "face": "radar",
   "faces": [
     {
       "id": "orbit",
@@ -115,7 +115,7 @@
     "#7eb0d4",
     "#c4a4d4"
   ],
-  "brightness": 6552,
+  "brightness": 17205,
   "dim_floor": 1500,
   "sounds": [
     {
