@@ -46,7 +46,7 @@
   "phone_lock": false,
   "autostart": true,
   "hour12": false,
-  "face": "radar",
+  "face": "orbit",
   "faces": [
     {
       "id": "orbit",

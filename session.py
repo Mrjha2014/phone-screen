@@ -394,7 +394,7 @@ class Session:
             if self._alive(gen):
                 self._open_and_pin()
             if self.watch_ok:
-                self._detail = f"{name}  ·  bVNC at localhost:{port}"
+                self._detail = f"{name}  ·  AVNC at localhost:{port}"
             else:
                 self._detail = f"{name} is connected. Pointer watch failed, so it will not dim on its own."
             self._push()
@@ -959,22 +959,26 @@ class Session:
         if code != 0:
             return False
         return any(
-            "mCurrentFocus=" in line and "RemoteCanvasActivity" in line
+            "mCurrentFocus=" in line and "com.gaurav.avnc" in line and "VncActivity" in line
             for line in out.splitlines()
         )
 
-    def _launch_bvnc(self):
-        """Start bVNC again. A viewer left open from before the unplug is a dead connection."""
+    def _launch_viewer(self):
+        """Open AVNC. A viewer left open from before the unplug is a dead connection."""
         port = int(self._opt("port"))
         self._adb("reverse", f"tcp:{port}", f"tcp:{port}")
         password = quote(str(self.settings.get("password") or ""), safe="")
-        uri = f"vnc://127.0.0.1:{port}?VncPassword={password}"
+        uri = (
+            f"vnc://127.0.0.1:{port}?VncPassword={password}"
+            "&SecurityType=2&ColorLevel=7"
+        )
+        self._adb("shell", "am", "task", "lock", "stop")
         self._adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         self._adb(
             "shell",
             "am start -S -a android.intent.action.VIEW "
             f"-d '{uri}' "
-            "-n com.iiordanov.freebVNC/com.iiordanov.bVNC.RemoteCanvasActivity",
+            "-n com.gaurav.avnc/.UriReceiverActivity",
         )
 
     def _open_and_pin(self):
@@ -982,7 +986,7 @@ class Session:
             return
         self._vnc_opening = True
         try:
-            self._launch_bvnc()
+            self._launch_viewer()
             focused = False
             for _ in range(20):
                 if self._canvas_focused():
@@ -991,6 +995,7 @@ class Session:
                 time.sleep(0.35)
             if not focused:
                 return
+            self._adb("shell", "am", "force-stop", "com.iiordanov.freebVNC")
             if self.settings["phone_lock"]:
                 self._phone_lock_work(True)
             self._vnc_ready = True
@@ -1014,7 +1019,7 @@ class Session:
         for line in out.splitlines():
             if "mLockTaskModeState=" in line and "PINNED" in line:
                 pinned = True
-            if "Task{" in line and "com.iiordanov.freebVNC" in line:
+            if "Task{" in line and "com.gaurav.avnc" in line:
                 match = re.search(r"#(\d+)", line)
                 if match:
                     task = match.group(1)
