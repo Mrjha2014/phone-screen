@@ -1715,7 +1715,7 @@ class Session:
                 self._push()
         finally:
             self._call_checking = False
-            self._call_after = time.monotonic() + (0.9 if self._call else 1.2)
+            self._call_after = time.monotonic() + (0.9 if self._call else 3.0)
 
     def _write_call_file(self):
         payload = self._call or (
