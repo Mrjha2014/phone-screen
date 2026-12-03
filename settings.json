@@ -43,7 +43,7 @@
   ],
   "clock": true,
   "stay_awake": true,
-  "phone_lock": true,
+  "phone_lock": false,
   "autostart": true,
   "hour12": false,
   "face": "orbit",
@@ -115,7 +115,7 @@
     "#7eb0d4",
     "#c4a4d4"
   ],
-  "brightness": 8416,
+  "brightness": 4208,
   "dim_floor": 1500,
   "sounds": [
     {

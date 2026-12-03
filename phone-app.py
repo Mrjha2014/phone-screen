@@ -955,6 +955,7 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _on_phone_lock(self, switch, *_args):
         if self._loading or self._phone_guard:
             return
+        self._phone_hold = time.monotonic() + 1.6
         self.persist()
         self.session.set_phone_lock(switch.get_active())
 
@@ -1675,6 +1676,8 @@ class ControlWindow(Gtk.ApplicationWindow):
             self._apply_bright_max(bright_max)
         bright = payload.get("brightness")
         if bright is not None and time.monotonic() >= self._bright_hold:
+            if not payload.get("idle") and int(bright) > 30:
+                self._default_bright = int(bright)
             self._loading = True
             ceiling = max(1, int(self._bright_max))
             self.bright.set_value(max(0, min(ceiling, int(bright))))
@@ -1705,6 +1708,13 @@ class ControlWindow(Gtk.ApplicationWindow):
                 limit = str(phone.get("limit_level") or 0) if phone.get("limit_on") else "0"
                 for chip in self._limit_chips:
                     chip.mark(chip.value == limit)
+                self._phone_guard = False
+        if time.monotonic() >= self._phone_hold and "phone_lock" in payload:
+            locked_on_phone = bool(payload["phone_lock"])
+            if self.phone_lock.get_active() != locked_on_phone:
+                self._phone_guard = True
+                self.phone_lock.set_active(locked_on_phone)
+                self.settings["phone_lock"] = locked_on_phone
                 self._phone_guard = False
         self._paint_call(payload.get("call"), payload.get("missed_call"), base_status)
         self._paint_messages_and_wireless(payload)

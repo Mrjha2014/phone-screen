@@ -566,6 +566,8 @@ class Session:
         self._answered_key = None
         self._declined_key = None
         self._call_unpinned = False
+        self._pinned_on_phone = False
+        self._phone_sync_after = 0.0
         self._adb_serial = None
         self._adb_transport = None
         self._connection_mode = "none"
@@ -1431,6 +1433,8 @@ class Session:
             if transport_changed:
                 self._vnc_ready = False
                 self._push()
+            if appeared:
+                self._sync_from_phone()
             if self._suppress_auto or self._state in ("starting", "stopping"):
                 return
             if appeared:
@@ -1519,13 +1523,17 @@ class Session:
         if enabled:
             if self._call:
                 self._call_unpinned = True
+                self._pinned_on_phone = False
                 return
             self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "1")
             self._adb("shell", "settings", "put", "secure", "lock_to_app_exit_locked", "1")
             task, pinned = self._bvnc_lock()
             if task and not pinned:
                 self._adb("shell", "am", "task", "lock", task)
+            if task or pinned:
+                self._pinned_on_phone = True
             return
+        self._pinned_on_phone = False
         self._adb("shell", "am", "task", "lock", "stop")
         self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "0")
 
@@ -1574,11 +1582,14 @@ class Session:
 
     def _call_work(self):
         try:
-            had_phone = self._phone is not None
-            if not had_phone:
+            now = time.monotonic()
+            need_phone = self._phone is None or (not self.running and now >= self._phone_sync_after)
+            if need_phone:
                 self._read_phone()
+                self._sync_brightness_from_phone()
+                self._phone_sync_after = now + 5.0
             pushed = self._read_call()
-            if not had_phone and self._phone is not None and not pushed:
+            if need_phone and not pushed:
                 self._push()
         finally:
             self._call_checking = False
@@ -1656,6 +1667,7 @@ class Session:
             if prev is None and next_call is not None:
                 if self.running and self.settings.get("phone_lock") and not self._call_unpinned:
                     self._call_unpinned = True
+                    self._pinned_on_phone = False
                     unpin_now = True
             elif prev is not None and next_call is None and self._call_unpinned:
                 self._call_unpinned = False
@@ -1811,27 +1823,77 @@ class Session:
         self._device_status()
         self._push()
 
+    def _sync_brightness_from_phone(self):
+        self._read_bright_max()
+        value = self._bright_value()
+        if value is None:
+            return
+        self._last_bright = value
+        if not self.idle and self._dimmed_to is None and value > 30:
+            changed = self.settings.get("brightness") != value
+            self.saved_bright = value
+            self._write_bright(value)
+            if changed:
+                self.settings["brightness"] = value
+                try:
+                    store.save({"brightness": value})
+                except OSError:
+                    pass
+
+    def _set_phone_lock_state(self, enabled):
+        enabled = bool(enabled)
+        if bool(self.settings.get("phone_lock")) == enabled:
+            return
+        self.settings["phone_lock"] = enabled
+        try:
+            store.save({"phone_lock": enabled})
+        except OSError:
+            pass
+
+    def _sync_pin_state(self):
+        if self._vnc_opening or self._call or self._call_unpinned:
+            return
+        task, pinned = self._bvnc_lock()
+        if pinned:
+            self._pinned_on_phone = True
+            self._set_phone_lock_state(True)
+            return
+        if self._pinned_on_phone and self.settings.get("phone_lock"):
+            # User manually unpinned AVNC on the phone; mirror that to desktop settings.
+            self._pinned_on_phone = False
+            self._set_phone_lock_state(False)
+            return
+        if self.settings.get("phone_lock") and task:
+            self._phone_lock_work(True)
+
+    def _sync_from_phone(self):
+        """Pull live phone config (profile, limits, brightness, pin state, calls) on connect."""
+        self._read_phone()
+        self._sync_brightness_from_phone()
+        task, pinned = self._bvnc_lock()
+        if pinned:
+            self._pinned_on_phone = True
+            self._set_phone_lock_state(True)
+        else:
+            self._pinned_on_phone = False
+            code, lock_on = self._adb("shell", "settings", "get", "system", "lock_to_app_enabled", timeout=4)
+            if (code == 0 and lock_on.strip() == "0") or (task and self._canvas_focused()):
+                self._set_phone_lock_state(False)
+        self._read_call()
+        self._phone_sync_after = time.monotonic() + 5.0
+        self._push()
+
     def _poll_work(self):
         try:
-            self._read_bright_max()
-            value = self._bright_value()
-            if value is not None:
-                self._last_bright = value
-                if self.running and self.pointer_on and value > 30 and self._dimmed_to is None:
-                    self.saved_bright = value
-                    self._write_bright(value)
+            self._sync_brightness_from_phone()
             self._read_phone()
             if self.running and self._vnc_ready:
                 port = int(self._opt("port"))
                 rev_code, rev_out = self._adb("reverse", "--list", timeout=4)
                 if rev_code == 0 and f"tcp:{port}" not in rev_out:
                     self._vnc_ready = False
-            if self.settings["phone_lock"] and self.running and not self._call:
-                task, pinned = self._bvnc_lock()
-                if task and not pinned:
-                    self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "1")
-                    self._adb("shell", "settings", "put", "secure", "lock_to_app_exit_locked", "1")
-                    self._adb("shell", "am", "task", "lock", task)
+            if self.running:
+                self._sync_pin_state()
             self._push()
         finally:
             self._polling = False
