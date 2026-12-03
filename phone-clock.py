@@ -721,6 +721,80 @@ ACCENTS = (
     (196, 164, 212),
 )
 
+CALL_FILE = Path("/tmp/phone-screen.call")
+_call_cache = None
+_call_mtime = None
+
+
+def active_call():
+    """Read live call overlay state from CALL_FILE, cached by mtime."""
+    global _call_cache, _call_mtime
+    try:
+        mtime = CALL_FILE.stat().st_mtime
+    except OSError:
+        _call_cache = None
+        _call_mtime = None
+        return None
+    if mtime != _call_mtime:
+        try:
+            _call_cache = json.loads(CALL_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _call_cache = None
+        _call_mtime = mtime
+    return _call_cache
+
+
+def draw_call_overlay(image, call):
+    """Draw a minimal incoming/active/missed call indicator in the top-right corner."""
+    if not isinstance(call, dict):
+        return
+    state = call.get("state") or "ringing"
+    caller = str(call.get("caller") or "Call")
+    detail = str(call.get("detail") or "")
+    width, height = image.size
+    s = height / 540.0
+    draw = ImageDraw.Draw(image)
+    kicker_face = font(max(13, 14 * s), 600)
+    title_face = font(max(18, 23 * s), 560)
+    sub_face = font(max(13, 15 * s), 440)
+    pad = 32 * s
+    max_w = min(width * 0.42, 420 * s)
+
+    if state == "active":
+        started = call.get("started_at")
+        elapsed = ""
+        if started:
+            secs = max(0, int(time.time() - float(started)))
+            elapsed = f" · {secs // 60:02d}:{secs % 60:02d}"
+        kicker = f"ON CALL{elapsed}"
+        bar_color = (143, 181, 154, 255)
+    elif state == "missed":
+        at = call.get("at")
+        kicker = f"MISSED CALL · {at}" if at else "MISSED CALL"
+        bar_color = (224, 138, 106, 255)
+    elif state == "dialing":
+        kicker = "DIALING"
+        bar_color = (231, 211, 176, 255)
+    else:
+        kicker = "INCOMING CALL"
+        bar_color = (231, 211, 176, 255)
+
+    rx = width - pad
+    kicker_track = 1.6 * s
+    k_w = text_width(kicker, kicker_face, kicker_track)
+    draw_tracked(draw, kicker, rx - k_w, pad, kicker_face, bar_color, kicker_track, anchor="lt")
+    k_box = kicker_face.getbbox(kicker, anchor="lt")
+    y = pad + (k_box[3] - k_box[1]) + 10 * s
+    caller_line = fit_line(caller, title_face, max_w)
+    draw.text((rx, y), caller_line, font=title_face, fill=INK, anchor="rt")
+    t_box = title_face.getbbox(caller_line, anchor="lt")
+    y2 = y + (t_box[3] - t_box[1]) + 6 * s
+    if detail:
+        draw.text((rx, y2), fit_line(detail, sub_face, max_w), font=sub_face, fill=MUTED, anchor="rt")
+    bar_x = rx + 12 * s
+    mark = max(2, int(round(3 * s)))
+    draw.line((bar_x, pad, bar_x, y2 + (14 * s if detail else 0)), fill=bar_color, width=mark)
+
 
 def blend(a, b, u):
     return tuple(int(a[i] + (b[i] - a[i]) * u) for i in range(3)) + (255,)
@@ -1982,6 +2056,7 @@ def render_clock(width, height, now, t, style=None):
         image = _weather_behind(image, t)
     _with_reading["on"] = False
     draw_tasks(image, style.get("todos"))
+    draw_call_overlay(image, style.get("call") if "call" in style else active_call())
     return image
 
 

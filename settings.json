@@ -115,7 +115,7 @@
     "#7eb0d4",
     "#c4a4d4"
   ],
-  "brightness": 17205,
+  "brightness": 8416,
   "dim_floor": 1500,
   "sounds": [
     {
@@ -220,5 +220,7 @@
       "id": "weather",
       "label": "Weather"
     }
-  ]
+  ],
+  "pause_media": true,
+  "auto_copy_otp": true
 }
