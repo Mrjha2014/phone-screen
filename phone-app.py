@@ -621,6 +621,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._last_call_key = None
         self._last_missed_key = None
         self._last_otp_key = None
+        self._log_loading = False
+        self._log_timer = 0
         self._latest_otp_code = ""
         self._media_paused = False
         self._notifier = _DesktopNotifier(self._on_notif_action)
@@ -718,6 +720,10 @@ class ControlWindow(Gtk.ApplicationWindow):
 
     def _show_view(self, name):
         self.stack.set_visible_child_name(name)
+        if name == "phone":
+            self._refresh_log()
+            if not self._log_timer:
+                self._log_timer = GLib.timeout_add_seconds(30, self._log_tick)
         for key, button in self._nav_buttons.items():
             context = button.get_style_context()
             if key == name:
@@ -866,7 +872,6 @@ class ControlWindow(Gtk.ApplicationWindow):
         msg_row.pack_start(msg_kicker, False, False, 0)
         msg_row.pack_start(self._msg_label, True, True, 0)
         msg_row.pack_start(self._otp_copy_btn, False, False, 0)
-        box.pack_start(msg_row, False, False, 0)
         self._otp_copy_btn.hide()
         self._otp_copy_btn.set_no_show_all(True)
 
@@ -936,6 +941,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         page.set_valign(Gtk.Align.START)
         page.pack_start(card, False, False, 0)
         page.pack_start(wifi_card, False, False, 0)
+        page.pack_start(self._build_log_view(), False, False, 0)
         return page
 
     def _show_profile(self, ringer, zen):
@@ -1299,6 +1305,128 @@ class ControlWindow(Gtk.ApplicationWindow):
         tools.pack_start(self.hour12, False, False, 0)
         box.pack_start(tools, False, False, 0)
         return card
+
+    def _build_log_view(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        top = Gtk.Box(spacing=8)
+        self._log_status = Gtk.Label(label="", xalign=0)
+        self._log_status.get_style_context().add_class("faint")
+        top.pack_start(self._log_status, True, True, 0)
+        refresh = Gtk.Button(label="Refresh")
+        refresh.get_style_context().add_class("link")
+        refresh.connect("clicked", lambda *_: self._refresh_log())
+        top.pack_end(refresh, False, False, 0)
+        page.pack_start(top, False, False, 0)
+        columns = Gtk.Box(spacing=12, homogeneous=True)
+        self._log_calls = self._log_column(columns, "CALL LOG")
+        self._log_notifs = self._log_column(columns, "NOTIFICATIONS")
+        page.pack_start(columns, True, True, 0)
+        return page
+
+    def _log_column(self, parent, title):
+        shell, box = self._card()
+        box.pack_start(kicker(title), False, False, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.set_min_content_height(260)
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        scroll.add(rows)
+        box.pack_start(scroll, True, True, 0)
+        parent.pack_start(shell, True, True, 0)
+        return rows
+
+    def _log_tick(self):
+        if self._destroyed or self.stack.get_visible_child_name() != "phone":
+            self._log_timer = 0
+            return False
+        self._refresh_log()
+        return True
+
+    def _refresh_log(self):
+        if self._log_loading:
+            return
+        self._log_loading = True
+        self._log_status.set_text("Reading from phone…")
+        self.session.fetch_phone_log(self._on_phone_log)
+
+    @staticmethod
+    def _log_time(ms):
+        if not ms:
+            return ""
+        stamp = datetime.fromtimestamp(ms / 1000)
+        if stamp.date() == datetime.now().date():
+            return stamp.strftime("%H:%M")
+        return stamp.strftime("%d %b %H:%M")
+
+    @staticmethod
+    def _log_row(icon, heading, detail, when):
+        row = Gtk.Box(spacing=8)
+        image = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU)
+        image.set_valign(Gtk.Align.START)
+        row.pack_start(image, False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        top = Gtk.Box(spacing=6)
+        title = Gtk.Label(label=heading, xalign=0)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        top.pack_start(title, True, True, 0)
+        stamp = Gtk.Label(label=when, xalign=1)
+        stamp.get_style_context().add_class("faint")
+        top.pack_end(stamp, False, False, 0)
+        text.pack_start(top, False, False, 0)
+        if detail:
+            sub = Gtk.Label(label=detail, xalign=0)
+            sub.get_style_context().add_class("faint")
+            sub.set_line_wrap(True)
+            sub.set_lines(2)
+            sub.set_ellipsize(Pango.EllipsizeMode.END)
+            sub.set_max_width_chars(40)
+            text.pack_start(sub, False, False, 0)
+        row.pack_start(text, True, True, 0)
+        return row
+
+    @staticmethod
+    def _log_fill(box, rows, empty):
+        for child in box.get_children():
+            box.remove(child)
+        if not rows:
+            label = Gtk.Label(label=empty, xalign=0)
+            label.get_style_context().add_class("faint")
+            box.pack_start(label, False, False, 0)
+        for row in rows:
+            box.pack_start(row, False, False, 0)
+        box.show_all()
+
+    def _on_phone_log(self, result):
+        self._log_loading = False
+        if self._destroyed:
+            return False
+        icons = {
+            "Incoming": "call-incoming-symbolic",
+            "Outgoing": "call-outgoing-symbolic",
+            "Missed": "call-missed-symbolic",
+            "Rejected": "call-stop-symbolic",
+            "Blocked": "action-unavailable-symbolic",
+        }
+        calls = []
+        for call in result["calls"]:
+            who = call["name"] or call["number"] or "Unknown"
+            detail = call["type"]
+            if call["name"] and call["number"]:
+                detail += f"  ·  {call['number']}"
+            if call["duration"]:
+                minutes, seconds = divmod(call["duration"], 60)
+                detail += f"  ·  {minutes}:{seconds:02d}"
+            calls.append(self._log_row(icons.get(call["type"], "call-start-symbolic"), who, detail, self._log_time(call["date_ms"])))
+        notifs = []
+        for item in result["notifications"]:
+            heading = f"{item['app']}: {item['title']}" if item["title"] else item["app"]
+            notifs.append(self._log_row("preferences-system-notifications-symbolic", heading, item["text"], self._log_time(item["time_ms"])))
+        self._log_fill(self._log_calls, calls, "No calls found.")
+        self._log_fill(self._log_notifs, notifs, "No notifications on the phone.")
+        status = result["error"] or f"Updated {datetime.now().strftime('%H:%M:%S')}"
+        self._log_status.set_text(status)
+        return False
 
     def _build_todo_view(self):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)

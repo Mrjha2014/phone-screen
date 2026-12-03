@@ -359,6 +359,97 @@ def _parse_notif_records(text):
     return items
 
 
+CALL_LOG_TYPES = {
+    1: "Incoming",
+    2: "Outgoing",
+    3: "Missed",
+    4: "Voicemail",
+    5: "Rejected",
+    6: "Blocked",
+}
+CALL_LOG_SHELL = (
+    "content query --uri content://call_log/calls "
+    "--projection number:name:type:date:duration --sort 'date DESC LIMIT {limit}'"
+)
+NOTIF_LIST_SHELL = (
+    "dumpsys notification --noredact | "
+    "sed -n '/^  Notification List:/,/^  Notification attention state:/p'"
+)
+CALL_LOG_ROW = re.compile(
+    r"^Row: \d+ number=(?P<number>.*?), name=(?P<name>.*?), type=(?P<type>-?\d+), "
+    r"date=(?P<date>\d+), duration=(?P<duration>\d+)\s*$"
+)
+
+
+def parse_call_log(text):
+    """Parse `content query` rows from content://call_log/calls."""
+    rows = []
+    for line in (text or "").splitlines():
+        match = CALL_LOG_ROW.match(line.strip())
+        if not match:
+            continue
+        name = match.group("name").strip()
+        rows.append(
+            {
+                "number": match.group("number").strip(),
+                "name": "" if name == "NULL" else name,
+                "type": CALL_LOG_TYPES.get(int(match.group("type")), "Other"),
+                "date_ms": int(match.group("date")),
+                "duration": int(match.group("duration")),
+            }
+        )
+    return rows
+
+
+LOG_PKG_SKIP = {"android", "app", "apps", "com", "org", "net", "in", "co", "mobile", "client", "lite"}
+MULTILINE_EXTRA = re.compile(
+    r"android\.(?P<name>bigText|text)=(?:String|SpannableString|CharSequence) \((?P<value>.*?)\)\n\s+android\.",
+    re.S,
+)
+
+
+def _log_app_label(pkg):
+    if pkg in DIALER_PACKAGES or pkg in CALL_APP_LABELS:
+        return _app_label(pkg)
+    parts = [part for part in pkg.split(".") if part and part.lower() not in LOG_PKG_SKIP]
+    return parts[-1].capitalize() if parts else _app_label(pkg)
+
+
+def parse_notification_list(text):
+    """Return every active notification on the phone, newest first."""
+    items = []
+    seen = set()
+    for rec in re.split(r"(?m)^\s*NotificationRecord\(", text or "")[1:]:
+        when = re.search(r"mUpdateTimeMs=(\d+)", rec) or re.search(r"mCreationTimeMs=(\d+)", rec)
+        parsed = _parse_notif_records("NotificationRecord(" + rec)
+        if not parsed:
+            continue
+        item = parsed[0]
+        if item["pkg"] in SYSTEM_NOTIF_PACKAGES or "GROUP_SUMMARY" in item["flags"]:
+            continue
+        full = {m.group("name"): m.group("value") for m in MULTILINE_EXTRA.finditer(rec.split("publicNotification=", 1)[0])}
+        body = full.get("bigText") or item["big_text"] or full.get("text") or item["text"]
+        body = " ".join(body.split())
+        if not (item["title"] or body):
+            continue
+        dedupe = (item["pkg"], item["title"], body)
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        items.append(
+            {
+                "app": _log_app_label(item["pkg"]),
+                "pkg": item["pkg"],
+                "title": item["title"],
+                "text": body,
+                "category": item["category"],
+                "time_ms": int(when.group(1)) if when else 0,
+            }
+        )
+    items.sort(key=lambda item: item["time_ms"], reverse=True)
+    return items
+
+
 def parse_call_notifications(text):
     """Return active category=call notifications from `dumpsys notification --noredact`."""
     calls = []
@@ -1762,6 +1853,23 @@ class Session:
                 self._apply_call_snapshot(updated)
         finally:
             self._contact_inflight.discard(number)
+
+    def fetch_phone_log(self, on_done, limit=100):
+        """Read the phone's call log and notifications in a thread; on_done(result) runs on the GTK loop."""
+        def work():
+            result = {"calls": [], "notifications": [], "error": ""}
+            code, out = self._adb("shell", CALL_LOG_SHELL.format(limit=int(limit)), timeout=10)
+            if code == 0:
+                result["calls"] = parse_call_log(out)
+            else:
+                result["error"] = "Could not read call log. Is the phone connected?"
+            code, out = self._adb("shell", NOTIF_LIST_SHELL, timeout=10)
+            if code == 0:
+                result["notifications"] = parse_notification_list(out)
+            elif not result["error"]:
+                result["error"] = "Could not read notifications."
+            GLib.idle_add(on_done, result)
+        threading.Thread(target=work, daemon=True).start()
 
     def _call_action_work(self, action):
         keycodes = {

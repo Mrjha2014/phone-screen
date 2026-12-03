@@ -71,7 +71,7 @@
   ],
   "clock": true,
   "stay_awake": true,
-  "phone_lock": false,
+  "phone_lock": true,
   "autostart": true,
   "hour12": false,
   "face": "orbit",
@@ -203,7 +203,7 @@
     }
   ],
   "window_width": 960,
-  "window_height": 651,
+  "window_height": 675,
   "motion": "points",
   "motions": [
     {
