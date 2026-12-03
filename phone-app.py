@@ -1828,8 +1828,17 @@ class ControlWindow(Gtk.ApplicationWindow):
         bright_max = payload.get("bright_max")
         if bright_max:
             self._apply_bright_max(bright_max)
+        auto = bool(payload.get("auto_brightness"))
+        self.bright.set_sensitive(not auto)
+        self.bright.set_tooltip_text("Auto-brightness is on. Turn it off on the phone to set brightness here." if auto else None)
         bright = payload.get("brightness")
-        if bright is not None and time.monotonic() >= self._bright_hold:
+        if auto and not payload.get("idle"):
+            if bright is not None:
+                self._loading = True
+                self.bright.set_value(max(0, min(max(1, int(self._bright_max)), int(bright))))
+                self._loading = False
+            self.bright_value.set_text("Auto")
+        elif bright is not None and time.monotonic() >= self._bright_hold:
             if not payload.get("idle") and int(bright) > 30:
                 self._default_bright = int(bright)
             self._loading = True

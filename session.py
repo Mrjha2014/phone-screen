@@ -720,6 +720,7 @@ class Session:
             "brightness": self._last_bright,
             "bright_max": self.bright_max,
             "saved": self.saved_bright,
+            "auto_brightness": self._auto_bright(),
             "phone": self._phone,
             "call": self._call,
             "missed_call": self._missed_call,
@@ -1087,9 +1088,9 @@ class Session:
             return None
 
     def _capture_brightness(self):
-        code, mode = self._adb("shell", "settings", "get", "system", "screen_brightness_mode", timeout=5)
-        if code == 0 and mode.strip().lstrip("-").isdigit():
-            self.saved_mode = mode.strip()
+        # While dimmed the app has forced manual mode, so the phone's mode is not the user's choice.
+        if self._dimmed_to is None and not self.idle:
+            self._read_bright_mode()
         stored = None
         if BRIGHT_FILE.is_file():
             try:
@@ -1114,6 +1115,13 @@ class Session:
             self._write_bright(self.saved_bright)
         self._last_bright = current
 
+    def _read_bright_mode(self):
+        code, mode = self._adb("shell", "settings", "get", "system", "screen_brightness_mode", timeout=5)
+        if code == 0 and mode.strip().lstrip("-").isdigit():
+            self.saved_mode = mode.strip()
+    def _auto_bright(self):
+        """True when the user has auto-brightness on. The app then leaves it on except while dimmed."""
+        return self.saved_mode == "1"
     def _saved_brightness(self):
         raw = self.settings.get("brightness") if isinstance(self.settings, dict) else None
         try:
@@ -1134,6 +1142,8 @@ class Session:
             return
         self.saved_bright = target
         self._write_bright(target)
+        if self._auto_bright():
+            return
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
         self._last_bright = target
@@ -1478,6 +1488,13 @@ class Session:
             except ValueError:
                 pass
         target = self._bright_target(target)
+        if self._auto_bright():
+            self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "1")
+            time.sleep(0.2)
+            self._last_bright = self._bright_value()
+            self._detail = "Auto-brightness back on"
+            self._push()
+            return
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
         time.sleep(0.2)
@@ -1490,6 +1507,8 @@ class Session:
         self._push()
 
     def _brightness_work(self, value):
+        if self._auto_bright():
+            return
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(value))
         self._last_bright = value
@@ -1970,6 +1989,10 @@ class Session:
         self._last_bright = value
         if self.idle or self._dimmed_to is not None or self._waking or self._clock_alive():
             return
+        was_auto = self._auto_bright()
+        self._read_bright_mode()
+        if was_auto != self._auto_bright():
+            self._push()
         stored = None
         if BRIGHT_FILE.is_file():
             try:
@@ -1985,7 +2008,8 @@ class Session:
             changed = self.settings.get("brightness") != value
             self.saved_bright = value
             self._write_bright(value)
-            if changed:
+            # Auto-brightness moves the value all the time; only save levels the user picked.
+            if changed and not self._auto_bright():
                 self.settings["brightness"] = value
                 try:
                     store.save({"brightness": value})
