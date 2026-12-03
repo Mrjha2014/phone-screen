@@ -71,7 +71,7 @@
   ],
   "clock": true,
   "stay_awake": true,
-  "phone_lock": true,
+  "phone_lock": false,
   "autostart": true,
   "hour12": false,
   "face": "orbit",
