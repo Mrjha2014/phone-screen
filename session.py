@@ -602,6 +602,7 @@ class Session:
         self._device_misses = 0
         self._settled_gone = False
         self._suppress_auto = False
+        self._shutting_down = False
         self._vnc_ready = False
         self._vnc_opening = False
 
@@ -666,6 +667,8 @@ class Session:
         self._kick()
 
     def _kick(self):
+        if self._shutting_down:
+            return
         self._suppress_auto = False
         self._vnc_ready = False
         self._vnc_opening = False
@@ -691,7 +694,28 @@ class Session:
         self._push()
         threading.Thread(target=self._finish_stop, daemon=True).start()
 
+    def shutdown(self):
+        """Synchronously stop every host and phone component before app exit."""
+        self._shutting_down = True
+        self._suppress_auto = True
+        self._vnc_ready = False
+        self._gen += 1
+        self._cancel.set()
+        self.running = False
+        self.idle = False
+        self.pointer_on = False
+        self.watch_ok = False
+        self._call = None
+        self._missed_call = None
+        self._messages = []
+        self._otp = None
+        self._state = "stopped"
+        phone_up = self._device_status() == "device"
+        self._teardown(restore=phone_up, phone=phone_up)
+
     def tick(self):
+        if self._shutting_down:
+            return
         self._auto_async()
         self._call_async()
         self._ensure_async()
@@ -763,7 +787,7 @@ class Session:
         threading.Thread(target=self._disconnect_wireless_work, daemon=True).start()
 
     def poll_brightness(self):
-        if not self.running or self._polling:
+        if self._shutting_down or not self.running or self._polling:
             return
         self._polling = True
         threading.Thread(target=self._poll_work, daemon=True).start()
@@ -853,8 +877,10 @@ class Session:
             except OSError:
                 pass
             if phone:
-                self._phone_lock_work(False)
+                if self._pinned_on_phone or self.settings.get("phone_lock"):
+                    self._phone_lock_work(False)
                 if restore:
+                    self._adb("shell", "am", "force-stop", "com.gaurav.avnc", timeout=5)
                     self._restore_phone()
 
     def _drop_display(self):
@@ -1320,8 +1346,13 @@ class Session:
             return
         if not self.saved_bright:
             self._capture_brightness()
+        try:
+            floor = int(store.load().get("dim_floor", self.settings["dim_floor"]))
+        except (OSError, ValueError, TypeError, KeyError):
+            floor = int(self.settings["dim_floor"])
+        self.settings["dim_floor"] = floor
         target = self._bright_target(self.saved_bright)
-        dim = max(target // 2, int(self.settings["dim_floor"]))
+        dim = max(target // 2, floor)
         self._dimmed_to = dim
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(dim))
@@ -1829,7 +1860,20 @@ class Session:
         if value is None:
             return
         self._last_bright = value
-        if not self.idle and self._dimmed_to is None and value > 30:
+        if self.idle or self._dimmed_to is not None or self._waking or self._clock_alive():
+            return
+        stored = None
+        if BRIGHT_FILE.is_file():
+            try:
+                stored = int(BRIGHT_FILE.read_text().strip())
+            except ValueError:
+                stored = None
+        # When not actively awake with the pointer on the phone, never let a leftover dimmed value overwrite BRIGHT_FILE.
+        if not (self.running and self.pointer_on) and stored and stored > value:
+            if not self.saved_bright:
+                self.saved_bright = stored
+            return
+        if value > 30:
             changed = self.settings.get("brightness") != value
             self.saved_bright = value
             self._write_bright(value)
@@ -1900,13 +1944,13 @@ class Session:
 
     def _start_clock(self):
         self._stop_clock()
-        log = open("/tmp/phone-clock.log", "a", encoding="utf-8")
-        self._clock = subprocess.Popen(
-            [sys.executable, str(CLOCK_PY)],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with open("/tmp/phone-clock.log", "a", encoding="utf-8") as log:
+            self._clock = subprocess.Popen(
+                [sys.executable, str(CLOCK_PY)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         try:
             CLOCK_PID_FILE.write_text(str(self._clock.pid))
         except OSError:
@@ -1928,6 +1972,16 @@ class Session:
             except OSError:
                 pass
         _run(["pkill", "-f", str(CLOCK_PY)], timeout=3)
+        _run(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting.unloadScript",
+                "phoneclockstay",
+            ],
+            timeout=4,
+        )
         if proc is not None:
             self._reap(proc, timeout=1)
 

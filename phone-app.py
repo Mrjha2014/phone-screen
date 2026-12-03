@@ -3,6 +3,7 @@
 
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -435,6 +436,12 @@ class PhoneTray:
         self._revision += 1
         self.menu.LayoutUpdated.emit(self._revision, 0)
 
+    def close(self):
+        try:
+            self.bus.disconnect()
+        except Exception:
+            pass
+
     def activate(self, item_id):
         if item_id == 1:
             self.open_window()
@@ -602,6 +609,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._pulse_id = 0
         self._minute_id = 0
         self._destroyed = False
+        self._quitting = False
         self._prepare_window_size()
         self._loading = True
         self._hold = None
@@ -1436,9 +1444,27 @@ class ControlWindow(Gtk.ApplicationWindow):
                 setattr(self, attr, 0)
 
     def _quit(self):
+        if self._quitting:
+            return
+        self._quitting = True
+        self.hide()
+        self._on_destroy()
         self._notifier.close_ringing()
-        self.session.stop()
-        self.get_application().quit()
+        if self._media_paused:
+            self._media_paused = False
+            self._media.resume()
+        if self.tray is not None:
+            self.tray.close()
+
+        def finish():
+            try:
+                self.session.shutdown()
+            finally:
+                app = self.get_application()
+                if app is not None:
+                    GLib.idle_add(app.quit)
+
+        threading.Thread(target=finish, daemon=False).start()
 
     def _toggle_password(self, _button):
         show = not self.password.get_visibility()
@@ -1978,6 +2004,16 @@ def main():
     if settings is not None:
         settings.set_property("gtk-application-prefer-dark-theme", True)
     app = PhoneApp()
+
+    def _on_signal():
+        if app.window is not None:
+            app.window._quit()
+        else:
+            app.quit()
+        return False
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, _on_signal)
     return app.run(sys.argv)
 
 
