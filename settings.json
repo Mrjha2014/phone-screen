@@ -43,7 +43,7 @@
   ],
   "clock": true,
   "stay_awake": true,
-  "phone_lock": false,
+  "phone_lock": true,
   "autostart": true,
   "hour12": false,
   "face": "orbit",
