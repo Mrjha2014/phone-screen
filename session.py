@@ -1,11 +1,15 @@
 """Virtual phone display: krfb, pointer watch, idle brightness, clock."""
 
+import ipaddress
+import json
+import os
 import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -34,7 +38,66 @@ _MARKERS = (
     "__STATE__",
     "__LIMIT__",
     "__LIMIT_AT__",
+    "__TELEPHONY__",
+    "__CALL_NOTIF__",
 )
+
+CALL_SHELL = (
+    "echo __TELEPHONY__; dumpsys telephony.registry; "
+    "echo __CALL_NOTIF__; dumpsys notification --noredact | "
+    "sed -n '/^  Notification List:/,/^  Notification attention state:/p'"
+)
+
+DIALER_PACKAGES = {
+    "com.android.dialer",
+    "com.google.android.dialer",
+    "com.android.incallui",
+    "com.oplus.dialer",
+    "com.coloros.dialer",
+    "com.samsung.android.incallui",
+    "com.miui.incallui",
+    "com.oneplus.dialer",
+}
+
+CALL_APP_LABELS = {
+    "com.whatsapp": "WhatsApp",
+    "com.whatsapp.w4b": "WhatsApp Business",
+    "org.telegram.messenger": "Telegram",
+    "org.telegram.plus": "Telegram",
+    "com.google.android.apps.tachyon": "Google Meet",
+    "com.google.android.apps.messaging": "Messages",
+    "com.android.mms": "Messages",
+    "com.oplus.mms": "Messages",
+    "com.samsung.android.messaging": "Messages",
+    "com.discord": "Discord",
+    "com.viber.voip": "Viber",
+    "com.skype.raider": "Skype",
+    "us.zoom.videomeetings": "Zoom",
+    "com.microsoft.teams": "Teams",
+}
+
+SYSTEM_NOTIF_PACKAGES = {
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.providers.downloads",
+    "com.oplus.battery",
+    "com.gaurav.avnc",
+}
+
+OTP_RE = re.compile(
+    r"(?:otp|verification|verify|one[- ]time|passcode|security code|auth(?:entication)? code|login code|pin)\D{0,24}(?<!\d)(\d{4,8})(?!\d)"
+    r"|(?<!\d)(\d{4,8})(?!\d)\D{0,24}(?:is your|is the)\s+(?:otp|verification|verify|one[- ]time|passcode|code|pin)",
+    re.IGNORECASE,
+)
+
+GENERIC_CALL_TITLES = {
+    "phone",
+    "incoming call",
+    "ongoing call",
+    "dialing",
+    "calling",
+}
 
 RADIO = {
     "NR_SA": "5G",
@@ -155,12 +218,410 @@ def parse_phone(text):
     }
 
 
+def clean_phone_number(raw):
+    """Keep digits and an optional leading '+' so shell queries and matching stay safe."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    lead = "+" if text.startswith("+") else ""
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return f"{lead}{digits}" if digits else ""
+
+
+def _unwrap_extra(raw):
+    """Extract the string inside dumpsys notification extra values like String (...)."""
+    val = raw.strip()
+    if not val or val == "null":
+        return ""
+    match = re.match(r"^(?:String|SpannableString|CharSequence)\s*\((.*)\)\s*$", val)
+    if match:
+        return match.group(1).strip()
+    return val
+
+
+def _app_label(pkg):
+    if not pkg:
+        return "Phone"
+    if pkg in DIALER_PACKAGES:
+        return "Phone"
+    if pkg in CALL_APP_LABELS:
+        return CALL_APP_LABELS[pkg]
+    tail = pkg.rsplit(".", 1)[-1]
+    return tail.capitalize() if tail else pkg
+
+
+def parse_telephony_calls(text):
+    """Return non-idle telephony slots parsed from `dumpsys telephony.registry`."""
+    if not text:
+        return []
+    slots = []
+    parts = re.split(r"(?m)^\s*Phone Id=(\d+)\s*$", text)
+    if len(parts) >= 3:
+        pairs = [(int(parts[i]), parts[i + 1]) for i in range(1, len(parts), 2)]
+    else:
+        pairs = [(0, text)]
+    for phone_id, block in pairs:
+        # Stop before any nested/subsequent section if needed; only look at top fields.
+        def _int(key):
+            match = re.search(rf"(?m)^\s*{key}=(-?\d+)", block)
+            return int(match.group(1)) if match else 0
+
+        call_state = _int("mCallState")
+        ringing_state = _int("mRingingCallState")
+        fg_state = _int("mForegroundCallState")
+        bg_state = _int("mBackgroundCallState")
+        if call_state == 0 and ringing_state == 0 and fg_state == 0 and bg_state == 0:
+            continue
+        num_match = re.search(r"(?m)^\s*mCallIncomingNumber=(.*)$", block)
+        number = num_match.group(1).strip() if num_match else ""
+        if call_state == 1 or ringing_state in (5, 6):
+            state = "ringing"
+        elif fg_state in (3, 4):
+            state = "dialing"
+        else:
+            state = "active"
+        slots.append(
+            {
+                "phone_id": phone_id,
+                "state": state,
+                "number": number,
+            }
+        )
+    order = {"ringing": 0, "dialing": 1, "active": 2}
+    slots.sort(key=lambda item: order.get(item["state"], 9))
+    return slots
+
+
+def _parse_notif_records(text):
+    """Parse active NotificationRecord blocks from `dumpsys notification --noredact`."""
+    if not text:
+        return []
+    if "  Notification List:" in text:
+        text = text.split("  Notification List:", 1)[1]
+    for stop in (
+        "  Notification attention state:",
+        "  mArchive=",
+        "  Snoozed notifications:",
+        "  Ranking Config:",
+    ):
+        if stop in text:
+            text = text.split(stop, 1)[0]
+    records = re.split(r"(?m)^\s*NotificationRecord\(", text)
+    items = []
+    for rec in records[1:]:
+        header = rec.splitlines()[0]
+        outer = header.split("publicVersion=", 1)[0]
+        pkg_match = re.search(r"\bpkg=([^\s]+)", outer)
+        key_match = re.search(r"\bkey=([^\s:]+)", outer)
+        cat_match = re.search(r"\bcategory=([^\s)]+)", outer)
+        flags_match = re.search(r"\bflags=([^\s)]+)", outer)
+        pkg = pkg_match.group(1) if pkg_match else ""
+        key = key_match.group(1) if key_match else ""
+        category = cat_match.group(1) if cat_match else ""
+        flags = flags_match.group(1) if flags_match else ""
+        body = rec.split("publicNotification=", 1)[0]
+        title = ""
+        body_text = ""
+        sub_text = ""
+        big_text = ""
+        chronometer = False
+        has_fullscreen = False
+        for line in body.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("fullscreenIntent=PendingIntent"):
+                has_fullscreen = True
+            elif stripped.startswith("android.title="):
+                title = _unwrap_extra(stripped.split("=", 1)[1])
+            elif stripped.startswith("android.text="):
+                body_text = _unwrap_extra(stripped.split("=", 1)[1])
+            elif stripped.startswith("android.subText="):
+                sub_text = _unwrap_extra(stripped.split("=", 1)[1])
+            elif stripped.startswith("android.bigText="):
+                big_text = _unwrap_extra(stripped.split("=", 1)[1])
+            elif stripped == "android.showChronometer=Boolean (true)":
+                chronometer = True
+            elif stripped.startswith("flags=") and not flags:
+                flags = stripped.split("=", 1)[1]
+        items.append(
+            {
+                "pkg": pkg,
+                "key": key or f"{pkg}:{title}",
+                "category": category,
+                "flags": flags,
+                "title": title,
+                "text": body_text,
+                "big_text": big_text,
+                "sub_text": sub_text,
+                "chronometer": chronometer,
+                "has_fullscreen": has_fullscreen,
+            }
+        )
+    return items
+
+
+CALL_LOG_TYPES = {
+    1: "Incoming",
+    2: "Outgoing",
+    3: "Missed",
+    4: "Voicemail",
+    5: "Rejected",
+    6: "Blocked",
+}
+CALL_LOG_SHELL = (
+    "content query --uri content://call_log/calls "
+    "--projection number:name:type:date:duration --sort 'date DESC LIMIT {limit}'"
+)
+NOTIF_LIST_SHELL = (
+    "dumpsys notification --noredact | "
+    "sed -n '/^  Notification List:/,/^  Notification attention state:/p'"
+)
+CALL_LOG_ROW = re.compile(
+    r"^Row: \d+ number=(?P<number>.*?), name=(?P<name>.*?), type=(?P<type>-?\d+), "
+    r"date=(?P<date>\d+), duration=(?P<duration>\d+)\s*$"
+)
+
+
+def parse_call_log(text):
+    """Parse `content query` rows from content://call_log/calls."""
+    rows = []
+    for line in (text or "").splitlines():
+        match = CALL_LOG_ROW.match(line.strip())
+        if not match:
+            continue
+        name = match.group("name").strip()
+        rows.append(
+            {
+                "number": match.group("number").strip(),
+                "name": "" if name == "NULL" else name,
+                "type": CALL_LOG_TYPES.get(int(match.group("type")), "Other"),
+                "date_ms": int(match.group("date")),
+                "duration": int(match.group("duration")),
+            }
+        )
+    return rows
+
+
+LOG_PKG_SKIP = {"android", "app", "apps", "com", "org", "net", "in", "co", "mobile", "client", "lite"}
+MULTILINE_EXTRA = re.compile(
+    r"android\.(?P<name>bigText|text)=(?:String|SpannableString|CharSequence) \((?P<value>.*?)\)\n\s+android\.",
+    re.S,
+)
+
+
+def _log_app_label(pkg):
+    if pkg in DIALER_PACKAGES or pkg in CALL_APP_LABELS:
+        return _app_label(pkg)
+    parts = [part for part in pkg.split(".") if part and part.lower() not in LOG_PKG_SKIP]
+    return parts[-1].capitalize() if parts else _app_label(pkg)
+
+
+def parse_notification_list(text):
+    """Return every active notification on the phone, newest first."""
+    items = []
+    seen = set()
+    for rec in re.split(r"(?m)^\s*NotificationRecord\(", text or "")[1:]:
+        when = re.search(r"mUpdateTimeMs=(\d+)", rec) or re.search(r"mCreationTimeMs=(\d+)", rec)
+        parsed = _parse_notif_records("NotificationRecord(" + rec)
+        if not parsed:
+            continue
+        item = parsed[0]
+        if item["pkg"] in SYSTEM_NOTIF_PACKAGES or "GROUP_SUMMARY" in item["flags"]:
+            continue
+        full = {m.group("name"): m.group("value") for m in MULTILINE_EXTRA.finditer(rec.split("publicNotification=", 1)[0])}
+        body = full.get("bigText") or item["big_text"] or full.get("text") or item["text"]
+        body = " ".join(body.split())
+        if not (item["title"] or body):
+            continue
+        dedupe = (item["pkg"], item["title"], body)
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        items.append(
+            {
+                "app": _log_app_label(item["pkg"]),
+                "pkg": item["pkg"],
+                "title": item["title"],
+                "text": body,
+                "category": item["category"],
+                "time_ms": int(when.group(1)) if when else 0,
+            }
+        )
+    items.sort(key=lambda item: item["time_ms"], reverse=True)
+    return items
+
+
+def parse_call_notifications(text):
+    """Return active category=call notifications from `dumpsys notification --noredact`."""
+    calls = []
+    for item in _parse_notif_records(text):
+        if item["category"] != "call":
+            continue
+        pkg = item["pkg"]
+        lowered = item["text"].lower()
+        if item["chronometer"]:
+            state = "active"
+        elif item["has_fullscreen"] or any(word in lowered for word in ("incoming", "ringing", "calling")):
+            state = "ringing"
+        else:
+            state = "active"
+        calls.append(
+            {
+                "pkg": pkg,
+                "source": "phone" if pkg in DIALER_PACKAGES else _app_label(pkg),
+                "is_dialer": pkg in DIALER_PACKAGES,
+                "title": item["title"],
+                "text": item["text"],
+                "sub_text": item["sub_text"],
+                "state": state,
+            }
+        )
+    return calls
+
+
+def extract_otp(text):
+    """Extract a verification/OTP code when OTP context keywords are present."""
+    if not text:
+        return ""
+    match = OTP_RE.search(text)
+    if not match:
+        return ""
+    return match.group(1) or match.group(2) or ""
+
+
+def parse_messages_and_otp(text):
+    """Return (recent_messages, latest_otp) from active notifications."""
+    notif_text = _section(text, "CALL_NOTIF") if "__CALL_NOTIF__" in text else text
+    messages = []
+    latest_otp = None
+    seen_texts = set()
+    for item in _parse_notif_records(notif_text):
+        pkg = item["pkg"]
+        if item["category"] == "call" or pkg in SYSTEM_NOTIF_PACKAGES:
+            continue
+        flags = item["flags"]
+        if "GROUP_SUMMARY" in flags or "ONGOING_EVENT" in flags:
+            continue
+        body = item["big_text"] or item["text"]
+        title = item["title"]
+        if not (title and body):
+            continue
+        dedupe = (pkg, title, body)
+        if dedupe in seen_texts:
+            continue
+        seen_texts.add(dedupe)
+        app = _app_label(pkg)
+        otp_code = extract_otp(f"{title} {body}")
+        if otp_code and latest_otp is None:
+            latest_otp = {
+                "code": otp_code,
+                "sender": title,
+                "app": app,
+                "text": body,
+                "key": f"{item['key']}:{otp_code}",
+            }
+        if item["category"] in ("msg", "email", "social", "") or otp_code:
+            messages.append(
+                {
+                    "app": app,
+                    "sender": title,
+                    "text": body,
+                    "otp": otp_code,
+                    "key": item["key"],
+                }
+            )
+    return messages[:3], latest_otp
+
+
+def _sim_label(phone_id, sim_text):
+    parts = [part.strip() for part in str(sim_text or "").split("·") if part.strip()]
+    base = f"SIM {phone_id + 1}"
+    if phone_id < len(parts) and parts[phone_id] not in ("No SIM", "—"):
+        return f"{base} · {parts[phone_id]}"
+    return base
+
+
+def _lookup_cached_name(number, contacts):
+    if not number or not contacts:
+        return ""
+    if number in contacts:
+        return contacts[number]
+    cleaned = clean_phone_number(number)
+    if cleaned and cleaned in contacts:
+        return contacts[cleaned]
+    digits = cleaned.lstrip("+")
+    if len(digits) >= 7:
+        tail = digits[-10:]
+        for key, name in contacts.items():
+            key_digits = clean_phone_number(key).lstrip("+")
+            if key_digits and (key_digits == digits or key_digits.endswith(tail) or tail.endswith(key_digits)):
+                if name:
+                    return name
+    return ""
+
+
+def parse_call(text, sim_text="", contacts=None):
+    """Combine telephony state and call notifications into a single call snapshot or None."""
+    telephony = _section(text, "TELEPHONY") if "__TELEPHONY__" in text else text
+    notif_text = _section(text, "CALL_NOTIF") if "__CALL_NOTIF__" in text else ""
+    slots = parse_telephony_calls(telephony)
+    notifs = parse_call_notifications(notif_text)
+
+    if slots:
+        slot = slots[0]
+        state = slot["state"]
+        number = slot["number"]
+        sim = _sim_label(slot["phone_id"], sim_text)
+        dialer_notif = next((n for n in notifs if n["is_dialer"]), None)
+        if dialer_notif is None and notifs:
+            dialer_notif = notifs[0]
+        contact_name = _lookup_cached_name(number, contacts)
+        notif_title = dialer_notif["title"] if dialer_notif else ""
+        if notif_title.lower() in GENERIC_CALL_TITLES:
+            notif_title = ""
+        caller = contact_name or notif_title or number or (
+            "Incoming call" if state == "ringing" else "Call in progress"
+        )
+        detail_parts = []
+        if number and caller != number:
+            detail_parts.append(number)
+        if sim:
+            detail_parts.append(sim)
+        if dialer_notif and dialer_notif["text"] and dialer_notif["text"] != caller:
+            detail_parts.append(dialer_notif["text"])
+        return {
+            "state": state,
+            "caller": caller,
+            "number": number,
+            "detail": "  ·  ".join(detail_parts),
+            "source": "phone",
+            "sim": sim,
+            "key": f"phone:{slot['phone_id']}:{number or caller}",
+        }
+
+    if notifs:
+        notif = next((n for n in notifs if n["state"] == "ringing"), notifs[0])
+        caller = notif["title"] or notif["source"]
+        detail_parts = [part for part in (notif["source"], notif["text"]) if part and part != caller]
+        return {
+            "state": notif["state"],
+            "caller": caller,
+            "number": "",
+            "detail": "  ·  ".join(detail_parts),
+            "source": notif["source"],
+            "sim": "",
+            "key": f"notif:{notif['pkg']}:{caller}",
+        }
+
+    return None
+
+
 ROOT = Path(__file__).resolve().parent
 WATCH_JS = ROOT / "phonewatch.js"
 CLOCK_PY = ROOT / "phone-clock.py"
 BRIGHT_FILE = Path("/tmp/phone-screen.brightness")
 KWIN_ID_FILE = Path("/tmp/phone-screen.kwinscript")
 CLOCK_PID_FILE = Path("/tmp/phone-screen.clock")
+CALL_FILE = Path("/tmp/phone-screen.call")
 
 
 def _run(args, timeout=12):
@@ -187,10 +648,27 @@ class Session:
         self._detail = "Display is off"
         self._last_bright = None
         self._phone = None
+        self._call = None
+        self._missed_call = None
+        self._messages = []
+        self._otp = None
+        self._call_started_at = None
+        self._call_started_key = None
+        self._answered_key = None
+        self._declined_key = None
+        self._call_unpinned = False
+        self._pinned_on_phone = False
+        self._phone_sync_after = 0.0
+        self._adb_serial = None
+        self._adb_transport = None
+        self._connection_mode = "none"
+        self._wireless_target = ""
+        self._wireless_status = ""
         self._gen = 0
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._adb_lock = threading.Lock()
+        self._call_lock = threading.Lock()
         self._krfb = None
         self._journal = None
         self._clock = None
@@ -202,6 +680,11 @@ class Session:
         self._ensure_after = 0.0
         self._auto_checking = False
         self._auto_after = 0.0
+        self._call_checking = False
+        self._call_after = 0.0
+        self._last_call_raw = ""
+        self._contact_cache = {}
+        self._contact_inflight = set()
         self._watch_seen = 0.0
         self._watch_reloading = False
         self._watch_lock = threading.Lock()
@@ -210,6 +693,7 @@ class Session:
         self._device_misses = 0
         self._settled_gone = False
         self._suppress_auto = False
+        self._shutting_down = False
         self._vnc_ready = False
         self._vnc_opening = False
 
@@ -236,7 +720,17 @@ class Session:
             "brightness": self._last_bright,
             "bright_max": self.bright_max,
             "saved": self.saved_bright,
+            "auto_brightness": self._auto_bright(),
             "phone": self._phone,
+            "call": self._call,
+            "missed_call": self._missed_call,
+            "messages": self._messages,
+            "otp": self._otp,
+            "wireless": {
+                "mode": self._connection_mode,
+                "target": self._wireless_target,
+                "status": self._wireless_status,
+            },
             "phone_lock": bool(self.settings["phone_lock"]),
             "running": self.running,
             "left_at": self.left_at,
@@ -265,6 +759,8 @@ class Session:
         self._kick()
 
     def _kick(self):
+        if self._shutting_down:
+            return
         self._suppress_auto = False
         self._vnc_ready = False
         self._vnc_opening = False
@@ -290,10 +786,34 @@ class Session:
         self._push()
         threading.Thread(target=self._finish_stop, daemon=True).start()
 
+    def shutdown(self):
+        """Synchronously stop every host and phone component before app exit."""
+        self._shutting_down = True
+        self._suppress_auto = True
+        self._vnc_ready = False
+        self._gen += 1
+        self._cancel.set()
+        self.running = False
+        self.idle = False
+        self.pointer_on = False
+        self.watch_ok = False
+        self._call = None
+        self._missed_call = None
+        self._messages = []
+        self._otp = None
+        self._state = "stopped"
+        phone_up = self._device_status() == "device"
+        self._teardown(restore=phone_up, phone=phone_up)
+
     def tick(self):
+        if self._shutting_down:
+            return
         self._auto_async()
+        self._call_async()
         self._ensure_async()
         self._revive_watch()
+        if self._call:
+            return
         if not (self.running and self.watch_ok and not self.pointer_on and not self.idle):
             return
         wait = int(self.settings["idle_secs"])
@@ -339,8 +859,27 @@ class Session:
     def set_charge_limit(self, level):
         threading.Thread(target=self._limit_work, args=(int(level),), daemon=True).start()
 
+    def call_action(self, action):
+        threading.Thread(target=self._call_action_work, args=(str(action),), daemon=True).start()
+
+    def clear_missed_call(self):
+        if self._missed_call is None:
+            return
+        self._missed_call = None
+        self._write_call_file()
+        self._push()
+
+    def enable_wireless_adb(self):
+        threading.Thread(target=self._enable_wireless_work, daemon=True).start()
+
+    def connect_wireless(self, target=""):
+        threading.Thread(target=self._connect_wireless_work, args=(str(target),), daemon=True).start()
+
+    def disconnect_wireless(self):
+        threading.Thread(target=self._disconnect_wireless_work, daemon=True).start()
+
     def poll_brightness(self):
-        if not self.running or self._polling:
+        if self._shutting_down or not self.running or self._polling:
             return
         self._polling = True
         threading.Thread(target=self._poll_work, daemon=True).start()
@@ -425,9 +964,15 @@ class Session:
             self._stop_clock()
             self._unload_watch()
             self._stop_krfb()
+            try:
+                CALL_FILE.unlink()
+            except OSError:
+                pass
             if phone:
-                self._phone_lock_work(False)
+                if self._pinned_on_phone or self.settings.get("phone_lock"):
+                    self._phone_lock_work(False)
                 if restore:
+                    self._adb("shell", "am", "force-stop", "com.gaurav.avnc", timeout=5)
                     self._restore_phone()
 
     def _drop_display(self):
@@ -453,18 +998,56 @@ class Session:
 
     def _adb(self, *args, timeout=12):
         with self._adb_lock:
-            return _run(["adb", *args], timeout=timeout)
+            cmd = ["adb"]
+            if (
+                self._adb_serial
+                and args
+                and args[0] not in ("devices", "connect", "disconnect", "start-server", "kill-server")
+            ):
+                cmd.extend(["-s", self._adb_serial])
+            cmd.extend(args)
+            return _run(cmd, timeout=timeout)
 
     def _device_status(self):
-        """none until the cable is in, then unauthorized or offline, then device."""
-        code, out = self._adb("devices", timeout=5)
+        """none until a device appears, then unauthorized or offline, then device."""
+        code, out = self._adb("devices", "-l", timeout=5)
         if code != 0:
+            self._adb_serial = None
+            self._adb_transport = None
+            self._connection_mode = "none"
             return "none"
+        usb_devices = []
+        wifi_devices = []
+        other_state = None
         for line in out.splitlines()[1:]:
             parts = line.split()
-            if len(parts) >= 2 and parts[1] in ("device", "unauthorized", "offline"):
-                return parts[1]
-        return "none"
+            if len(parts) < 2:
+                continue
+            serial, state = parts[0], parts[1]
+            tmatch = re.search(r"\btransport_id:(\S+)", line)
+            tid = tmatch.group(1) if tmatch else ""
+            if state == "device":
+                if ":" in serial:
+                    wifi_devices.append((serial, tid))
+                else:
+                    usb_devices.append((serial, tid))
+            elif state in ("unauthorized", "offline") and other_state is None:
+                other_state = state
+        if usb_devices:
+            self._adb_serial, tid = usb_devices[0]
+            self._adb_transport = (self._adb_serial, tid)
+            self._connection_mode = "usb"
+            return "device"
+        if wifi_devices:
+            self._adb_serial, tid = wifi_devices[0]
+            self._adb_transport = (self._adb_serial, tid)
+            self._connection_mode = "wifi"
+            self._wireless_target = self._adb_serial
+            return "device"
+        self._adb_serial = None
+        self._adb_transport = None
+        self._connection_mode = "none"
+        return other_state or "none"
 
     def _server_up(self, port):
         try:
@@ -505,9 +1088,9 @@ class Session:
             return None
 
     def _capture_brightness(self):
-        code, mode = self._adb("shell", "settings", "get", "system", "screen_brightness_mode", timeout=5)
-        if code == 0 and mode.strip().lstrip("-").isdigit():
-            self.saved_mode = mode.strip()
+        # While dimmed the app has forced manual mode, so the phone's mode is not the user's choice.
+        if self._dimmed_to is None and not self.idle:
+            self._read_bright_mode()
         stored = None
         if BRIGHT_FILE.is_file():
             try:
@@ -532,6 +1115,13 @@ class Session:
             self._write_bright(self.saved_bright)
         self._last_bright = current
 
+    def _read_bright_mode(self):
+        code, mode = self._adb("shell", "settings", "get", "system", "screen_brightness_mode", timeout=5)
+        if code == 0 and mode.strip().lstrip("-").isdigit():
+            self.saved_mode = mode.strip()
+    def _auto_bright(self):
+        """True when the user has auto-brightness on. The app then leaves it on except while dimmed."""
+        return self.saved_mode == "1"
     def _saved_brightness(self):
         raw = self.settings.get("brightness") if isinstance(self.settings, dict) else None
         try:
@@ -552,6 +1142,8 @@ class Session:
             return
         self.saved_bright = target
         self._write_bright(target)
+        if self._auto_bright():
+            return
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
         self._last_bright = target
@@ -855,8 +1447,13 @@ class Session:
             return
         if not self.saved_bright:
             self._capture_brightness()
+        try:
+            floor = int(store.load().get("dim_floor", self.settings["dim_floor"]))
+        except (OSError, ValueError, TypeError, KeyError):
+            floor = int(self.settings["dim_floor"])
+        self.settings["dim_floor"] = floor
         target = self._bright_target(self.saved_bright)
-        dim = max(target // 2, int(self.settings["dim_floor"]))
+        dim = max(target // 2, floor)
         self._dimmed_to = dim
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(dim))
@@ -891,6 +1488,13 @@ class Session:
             except ValueError:
                 pass
         target = self._bright_target(target)
+        if self._auto_bright():
+            self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "1")
+            time.sleep(0.2)
+            self._last_bright = self._bright_value()
+            self._detail = "Auto-brightness back on"
+            self._push()
+            return
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(target))
         time.sleep(0.2)
@@ -903,6 +1507,8 @@ class Session:
         self._push()
 
     def _brightness_work(self, value):
+        if self._auto_bright():
+            return
         self._adb("shell", "settings", "put", "system", "screen_brightness_mode", "0")
         self._adb("shell", "settings", "put", "system", "screen_brightness", str(value))
         self._last_bright = value
@@ -919,6 +1525,7 @@ class Session:
 
     def _auto_work(self):
         try:
+            prev_transport = self._adb_transport
             status = self._device_status()
             if status != "device":
                 self._device_misses += 1
@@ -929,6 +1536,23 @@ class Session:
                     self._device_was_present = False
                     self._suppress_auto = False
                     self._vnc_ready = False
+                    had_live = (
+                        self._call is not None
+                        or self._missed_call is not None
+                        or self._otp is not None
+                        or bool(self._messages)
+                    )
+                    self._call = None
+                    self._missed_call = None
+                    self._messages = []
+                    self._otp = None
+                    self._call_started_at = None
+                    self._call_started_key = None
+                    self._call_unpinned = False
+                    self._last_call_raw = ""
+                    self._contact_cache.clear()
+                    self._contact_inflight.clear()
+                    self._write_call_file()
                     if (
                         self.running
                         or self._state == "running"
@@ -937,11 +1561,21 @@ class Session:
                         or _krfb_alive()
                     ):
                         self._drop_display()
+                    elif had_live:
+                        self._push()
                 return
             self._device_misses = 0
             self._settled_gone = False
             appeared = not self._device_was_present
+            transport_changed = bool(
+                prev_transport and self._adb_transport and self._adb_transport != prev_transport
+            )
             self._device_was_present = True
+            if transport_changed:
+                self._vnc_ready = False
+                self._push()
+            if appeared:
+                self._sync_from_phone()
             if self._suppress_auto or self._state in ("starting", "stopping"):
                 return
             if appeared:
@@ -989,14 +1623,15 @@ class Session:
             self._launch_viewer()
             focused = False
             for _ in range(20):
+                if not self.running:
+                    return
                 if self._canvas_focused():
                     focused = True
                     break
                 time.sleep(0.35)
             if not focused:
                 return
-            self._adb("shell", "am", "force-stop", "com.iiordanov.freebVNC")
-            if self.settings["phone_lock"]:
+            if self.settings["phone_lock"] and not self._call:
                 self._phone_lock_work(True)
             self._vnc_ready = True
             self._push()
@@ -1027,12 +1662,19 @@ class Session:
 
     def _phone_lock_work(self, enabled):
         if enabled:
+            if self._call:
+                self._call_unpinned = True
+                self._pinned_on_phone = False
+                return
             self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "1")
             self._adb("shell", "settings", "put", "secure", "lock_to_app_exit_locked", "1")
             task, pinned = self._bvnc_lock()
             if task and not pinned:
                 self._adb("shell", "am", "task", "lock", task)
+            if task or pinned:
+                self._pinned_on_phone = True
             return
+        self._pinned_on_phone = False
         self._adb("shell", "am", "task", "lock", "stop")
         self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "0")
 
@@ -1069,35 +1711,378 @@ class Session:
         if parsed is not None:
             self._phone = parsed
 
+    def _call_async(self):
+        if self._call_checking or time.monotonic() < self._call_after:
+            return
+        if not (self._device_was_present or self.running):
+            return
+        if self._state in ("starting", "stopping") or self._polling or self._waking:
+            return
+        self._call_checking = True
+        threading.Thread(target=self._call_work, daemon=True).start()
+
+    def _call_work(self):
+        try:
+            now = time.monotonic()
+            need_phone = self._phone is None or (not self.running and now >= self._phone_sync_after)
+            if need_phone:
+                self._read_phone()
+                self._sync_brightness_from_phone()
+                self._phone_sync_after = now + 5.0
+            pushed = self._read_call()
+            if need_phone and not pushed:
+                self._push()
+        finally:
+            self._call_checking = False
+            self._call_after = time.monotonic() + (0.9 if self._call else 3.0)
+
+    def _write_call_file(self):
+        payload = self._call or (
+            {**self._missed_call, "state": "missed"} if self._missed_call else None
+        )
+        if not payload:
+            try:
+                CALL_FILE.unlink()
+            except OSError:
+                pass
+            return
+        tmp = CALL_FILE.with_suffix(".tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload))
+            os.replace(tmp, CALL_FILE)
+        except OSError:
+            pass
+
+    def _normalize_call(self, parsed):
+        if parsed is None:
+            return None
+        result = dict(parsed)
+        if result["state"] == "active":
+            if self._call_started_key != result["key"] or self._call_started_at is None:
+                self._call_started_key = result["key"]
+                self._call_started_at = time.time()
+            result["started_at"] = self._call_started_at
+        else:
+            result["started_at"] = None
+        return result
+
+    def _apply_call_snapshot(self, parsed, messages=None, otp=None):
+        with self._call_lock:
+            prev = self._call
+            next_call = self._normalize_call(parsed)
+            changed = next_call != prev
+
+            if prev is not None and next_call is None:
+                key = prev.get("key")
+                if prev.get("state") == "ringing" and key not in (self._answered_key, self._declined_key):
+                    self._missed_call = {
+                        "caller": prev["caller"],
+                        "number": prev.get("number", ""),
+                        "detail": prev.get("detail", ""),
+                        "source": prev.get("source", "phone"),
+                        "at": datetime.now().strftime("%H:%M"),
+                        "key": f"missed:{key}:{int(time.time())}",
+                    }
+                    changed = True
+                self._call_started_at = None
+                self._call_started_key = None
+                self._answered_key = None
+                self._declined_key = None
+            elif next_call is not None and self._missed_call is not None:
+                self._missed_call = None
+                changed = True
+
+            self._call = next_call
+
+            if messages is not None and messages != self._messages:
+                self._messages = messages
+                changed = True
+            if otp != self._otp and (otp is not None or messages is not None):
+                self._otp = otp
+                changed = True
+
+            unpin_now = False
+            repin_now = False
+            if prev is None and next_call is not None:
+                if self.running and self.settings.get("phone_lock") and not self._call_unpinned:
+                    self._call_unpinned = True
+                    self._pinned_on_phone = False
+                    unpin_now = True
+            elif prev is not None and next_call is None and self._call_unpinned:
+                self._call_unpinned = False
+                if self.running and self.settings.get("phone_lock"):
+                    repin_now = True
+
+        if unpin_now:
+            self._adb("shell", "am", "task", "lock", "stop", timeout=5)
+        elif repin_now:
+            self._phone_lock_work(True)
+
+        if changed:
+            self._write_call_file()
+            self._push()
+        return changed
+
+    def _read_call(self):
+        code, out = self._adb("shell", CALL_SHELL, timeout=6)
+        if code != 0:
+            return False
+        self._last_call_raw = out
+        sim_text = (self._phone or {}).get("sim") or ""
+        parsed = parse_call(out, sim_text=sim_text, contacts=self._contact_cache)
+        messages, otp = parse_messages_and_otp(out)
+        if parsed and parsed.get("number"):
+            number = parsed["number"]
+            if number not in self._contact_cache and number not in self._contact_inflight:
+                self._contact_inflight.add(number)
+                threading.Thread(
+                    target=self._lookup_contact_work, args=(number,), daemon=True
+                ).start()
+        return self._apply_call_snapshot(parsed, messages=messages, otp=otp)
+
+    def _lookup_contact_work(self, number):
+        try:
+            cleaned = clean_phone_number(number)
+            name = ""
+            if len(cleaned.lstrip("+")) >= 3:
+                query = (
+                    "content query --uri content://com.android.contacts/data/phones "
+                    "--projection display_name:data1 "
+                    f"--where \"PHONE_NUMBERS_EQUAL(data1, '{cleaned}')\""
+                )
+                code, out = self._adb("shell", query, timeout=8)
+                if code == 0:
+                    match = re.search(r"display_name=([^,\n]+)", out)
+                    if match:
+                        candidate = match.group(1).strip()
+                        if candidate and candidate != "NULL":
+                            name = candidate
+            if len(self._contact_cache) > 500:
+                self._contact_cache.clear()
+            self._contact_cache[number] = name
+            if cleaned:
+                self._contact_cache[cleaned] = name
+            if name and self._call and self._call.get("number") == number and self._last_call_raw:
+                sim_text = (self._phone or {}).get("sim") or ""
+                updated = parse_call(
+                    self._last_call_raw, sim_text=sim_text, contacts=self._contact_cache
+                )
+                self._apply_call_snapshot(updated)
+        finally:
+            self._contact_inflight.discard(number)
+
+    def fetch_phone_log(self, on_done, limit=100):
+        """Read the phone's call log and notifications in a thread; on_done(result) runs on the GTK loop."""
+        def work():
+            result = {"calls": [], "notifications": [], "error": ""}
+            code, out = self._adb("shell", CALL_LOG_SHELL.format(limit=int(limit)), timeout=10)
+            if code == 0:
+                result["calls"] = parse_call_log(out)
+            else:
+                result["error"] = "Could not read call log. Is the phone connected?"
+            code, out = self._adb("shell", NOTIF_LIST_SHELL, timeout=10)
+            if code == 0:
+                result["notifications"] = parse_notification_list(out)
+            elif not result["error"]:
+                result["error"] = "Could not read notifications."
+            GLib.idle_add(on_done, result)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _call_action_work(self, action):
+        keycodes = {
+            "silence": "KEYCODE_VOLUME_DOWN",
+            "answer": "KEYCODE_CALL",
+            "end": "KEYCODE_ENDCALL",
+        }
+        keycode = keycodes.get(action)
+        if not keycode:
+            return
+        if self._call:
+            if action == "answer":
+                self._answered_key = self._call.get("key")
+            elif action == "end":
+                self._declined_key = self._call.get("key")
+        self._adb("shell", "input", "keyevent", keycode, timeout=5)
+        time.sleep(0.35)
+        self._read_call()
+
+    def _enable_wireless_work(self):
+        if self._connection_mode == "wifi" and self._wireless_target:
+            self._wireless_status = f"Connected over Wi-Fi ({self._wireless_target})"
+            self._push()
+            return
+        if self._connection_mode != "usb":
+            self._wireless_status = "Plug in USB first to enable Wi-Fi ADB"
+            self._push()
+            return
+        code, ip_out = self._adb(
+            "shell",
+            "ip -f inet addr show wlan0 | awk '/inet /{print $2}' | cut -d/ -f1",
+            timeout=5,
+        )
+        ip = ip_out.strip().splitlines()[0] if code == 0 and ip_out.strip() else ""
+        if not ip:
+            self._wireless_status = "Phone Wi-Fi IP not found"
+            self._push()
+            return
+        self._adb("tcpip", "5555", timeout=8)
+        time.sleep(1.0)
+        target = f"{ip}:5555"
+        c_code, c_out = self._adb("connect", target, timeout=8)
+        if c_code == 0 and ("connected" in c_out.lower() or "already" in c_out.lower()):
+            self._wireless_target = target
+            self._wireless_status = f"Ready over Wi-Fi ({target}). Safe to unplug USB."
+            if self.running:
+                port = int(self._opt("port"))
+                with self._adb_lock:
+                    _run(["adb", "-s", target, "reverse", f"tcp:{port}", f"tcp:{port}"], timeout=6)
+                self._vnc_ready = False
+        else:
+            self._wireless_status = c_out or "Could not connect over Wi-Fi"
+        self._push()
+
+    def _connect_wireless_work(self, target):
+        target = target.strip() or self._wireless_target
+        if not target:
+            self._wireless_status = "Enter phone IP (e.g. 192.168.1.50)"
+            self._push()
+            return
+        if ":" not in target:
+            target = f"{target}:5555"
+        host, port_str = target.rsplit(":", 1)
+        try:
+            ipaddress.ip_address(host)
+            port_num = int(port_str)
+            if not (1 <= port_num <= 65535):
+                raise ValueError
+        except ValueError:
+            self._wireless_status = "Invalid IP or port (expected e.g. 192.168.1.50:5555)"
+            self._push()
+            return
+        code, out = self._adb("connect", target, timeout=8)
+        if code == 0 and ("connected" in out.lower() or "already" in out.lower()):
+            self._wireless_target = target
+            self._wireless_status = f"Connected to {target}"
+            self._device_status()
+            if self.running:
+                self._vnc_ready = False
+        else:
+            self._wireless_status = out or f"Failed to connect to {target}"
+        self._push()
+
+    def _disconnect_wireless_work(self):
+        if self._wireless_target:
+            self._adb("disconnect", self._wireless_target, timeout=5)
+        else:
+            self._adb("disconnect", timeout=5)
+        self._wireless_status = "Wi-Fi ADB disconnected"
+        self._device_status()
+        self._push()
+
+    def _sync_brightness_from_phone(self):
+        self._read_bright_max()
+        value = self._bright_value()
+        if value is None:
+            return
+        self._last_bright = value
+        if self.idle or self._dimmed_to is not None or self._waking or self._clock_alive():
+            return
+        was_auto = self._auto_bright()
+        self._read_bright_mode()
+        if was_auto != self._auto_bright():
+            self._push()
+        stored = None
+        if BRIGHT_FILE.is_file():
+            try:
+                stored = int(BRIGHT_FILE.read_text().strip())
+            except ValueError:
+                stored = None
+        # When not actively awake with the pointer on the phone, never let a leftover dimmed value overwrite BRIGHT_FILE.
+        if not (self.running and self.pointer_on) and stored and stored > value:
+            if not self.saved_bright:
+                self.saved_bright = stored
+            return
+        if value > 30:
+            changed = self.settings.get("brightness") != value
+            self.saved_bright = value
+            self._write_bright(value)
+            # Auto-brightness moves the value all the time; only save levels the user picked.
+            if changed and not self._auto_bright():
+                self.settings["brightness"] = value
+                try:
+                    store.save({"brightness": value})
+                except OSError:
+                    pass
+
+    def _set_phone_lock_state(self, enabled):
+        enabled = bool(enabled)
+        if bool(self.settings.get("phone_lock")) == enabled:
+            return
+        self.settings["phone_lock"] = enabled
+        try:
+            store.save({"phone_lock": enabled})
+        except OSError:
+            pass
+
+    def _sync_pin_state(self):
+        if self._vnc_opening or self._call or self._call_unpinned:
+            return
+        task, pinned = self._bvnc_lock()
+        if pinned:
+            self._pinned_on_phone = True
+            self._set_phone_lock_state(True)
+            return
+        if self._pinned_on_phone and self.settings.get("phone_lock"):
+            # User manually unpinned AVNC on the phone; mirror that to desktop settings.
+            self._pinned_on_phone = False
+            self._set_phone_lock_state(False)
+            return
+        if self.settings.get("phone_lock") and task:
+            self._phone_lock_work(True)
+
+    def _sync_from_phone(self):
+        """Pull live phone config (profile, limits, brightness, pin state, calls) on connect."""
+        self._read_phone()
+        self._sync_brightness_from_phone()
+        task, pinned = self._bvnc_lock()
+        if pinned:
+            self._pinned_on_phone = True
+            self._set_phone_lock_state(True)
+        else:
+            self._pinned_on_phone = False
+            code, lock_on = self._adb("shell", "settings", "get", "system", "lock_to_app_enabled", timeout=4)
+            if (code == 0 and lock_on.strip() == "0") or (task and self._canvas_focused()):
+                self._set_phone_lock_state(False)
+        self._read_call()
+        self._phone_sync_after = time.monotonic() + 5.0
+        self._push()
+
     def _poll_work(self):
         try:
-            self._read_bright_max()
-            value = self._bright_value()
-            if value is not None:
-                self._last_bright = value
-                if self.running and self.pointer_on and value > 30 and self._dimmed_to is None:
-                    self.saved_bright = value
-                    self._write_bright(value)
+            self._sync_brightness_from_phone()
             self._read_phone()
-            if self.settings["phone_lock"] and self.running:
-                task, pinned = self._bvnc_lock()
-                if task and not pinned:
-                    self._adb("shell", "settings", "put", "system", "lock_to_app_enabled", "1")
-                    self._adb("shell", "settings", "put", "secure", "lock_to_app_exit_locked", "1")
-                    self._adb("shell", "am", "task", "lock", task)
+            if self.running and self._vnc_ready:
+                port = int(self._opt("port"))
+                rev_code, rev_out = self._adb("reverse", "--list", timeout=4)
+                if rev_code == 0 and f"tcp:{port}" not in rev_out:
+                    self._vnc_ready = False
+            if self.running:
+                self._sync_pin_state()
             self._push()
         finally:
             self._polling = False
 
     def _start_clock(self):
         self._stop_clock()
-        log = open("/tmp/phone-clock.log", "a", encoding="utf-8")
-        self._clock = subprocess.Popen(
-            [sys.executable, str(CLOCK_PY)],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with open("/tmp/phone-clock.log", "a", encoding="utf-8") as log:
+            self._clock = subprocess.Popen(
+                [sys.executable, str(CLOCK_PY)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         try:
             CLOCK_PID_FILE.write_text(str(self._clock.pid))
         except OSError:
@@ -1119,6 +2104,16 @@ class Session:
             except OSError:
                 pass
         _run(["pkill", "-f", str(CLOCK_PY)], timeout=3)
+        _run(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting.unloadScript",
+                "phoneclockstay",
+            ],
+            timeout=4,
+        )
         if proc is not None:
             self._reap(proc, timeout=1)
 

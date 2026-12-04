@@ -3,6 +3,8 @@
 
 import importlib.util
 import os
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -254,6 +256,139 @@ def tray_pixmaps(path):
     return icons
 
 
+class _DesktopNotifier:
+    """Actionable desktop notifications via org.freedesktop.Notifications, with notify-send fallback."""
+
+    def __init__(self, on_action):
+        self._on_action = on_action
+        self._proxy = None
+        self._ring_id = 0
+        self._info_id = 0
+        try:
+            bus = SessionMessageBus()
+            self._proxy = bus.get_proxy(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications"
+            )
+            self._proxy.ActionInvoked.connect(self._handle_action)
+        except Exception:
+            self._proxy = None
+
+    def _handle_action(self, nid, action_key):
+        if nid in (self._ring_id, self._info_id):
+            GLib.idle_add(self._on_action, str(action_key))
+
+    def notify_ringing(self, call):
+        caller = call.get("caller") or "Incoming call"
+        detail = call.get("detail") or "Incoming phone call"
+        actions = (
+            ["answer", "Answer", "silence", "Silence", "end", "Decline", "default", "Open"]
+            if call.get("source") == "phone"
+            else ["silence", "Silence", "default", "Open"]
+        )
+        if self._proxy is not None:
+            try:
+                self._ring_id = int(
+                    self._proxy.Notify(
+                        "Phone Screen",
+                        self._ring_id,
+                        "call-start",
+                        f"Incoming call: {caller}",
+                        detail,
+                        actions,
+                        {"urgency": Variant("y", 2)},
+                        0,
+                    )
+                )
+                return
+            except Exception:
+                pass
+        self._fallback("call-start", f"Incoming call: {caller}", detail, critical=True)
+
+    def close_ringing(self):
+        if self._proxy is not None and self._ring_id:
+            try:
+                self._proxy.CloseNotification(self._ring_id)
+            except Exception:
+                pass
+        self._ring_id = 0
+
+    def notify_info(self, title, body, icon="dialog-information"):
+        if self._proxy is not None:
+            try:
+                self._info_id = int(
+                    self._proxy.Notify(
+                        "Phone Screen",
+                        self._info_id,
+                        icon,
+                        title,
+                        body,
+                        ["default", "Open"],
+                        {"urgency": Variant("y", 1)},
+                        5000,
+                    )
+                )
+                return
+            except Exception:
+                pass
+        self._fallback(icon, title, body, critical=False)
+
+    def _fallback(self, icon, title, body, critical=False):
+        cmd = ["notify-send", "-a", "Phone Screen", "-i", icon]
+        if critical:
+            cmd.extend(["-u", "critical"])
+        cmd.extend([title, body])
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+
+class _MediaPauser:
+    """Pause active MPRIS2 desktop players when a call starts, and resume when it ends."""
+
+    def __init__(self):
+        self._paused = []
+        self._lock = threading.Lock()
+
+    def pause(self):
+        with self._lock:
+            if self._paused:
+                return
+            try:
+                bus = SessionMessageBus()
+                dbus = bus.get_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus")
+                names = [n for n in dbus.ListNames() if n.startswith("org.mpris.MediaPlayer2.")]
+                for name in names:
+                    try:
+                        props = bus.get_proxy(name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties")
+                        status = props.Get("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
+                        if str(status) == "Playing":
+                            player = bus.get_proxy(name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player")
+                            player.Pause()
+                            self._paused.append(name)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+    def resume(self):
+        with self._lock:
+            if not self._paused:
+                return
+            names = list(self._paused)
+            self._paused.clear()
+        try:
+            bus = SessionMessageBus()
+            for name in names:
+                try:
+                    player = bus.get_proxy(name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player")
+                    player.Play()
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+
 class PhoneTray:
     """Status icon shown the whole time this app is running."""
 
@@ -267,6 +402,8 @@ class PhoneTray:
     def __init__(self, window):
         self.window = window
         self.detail = "Phone Screen"
+        self._call = None
+        self._revision = 1
         self.icons = tray_pixmaps(ICON)
         self.bus = SessionMessageBus()
         self.item = TrayItem(self)
@@ -292,6 +429,19 @@ class PhoneTray:
         self.detail = text
         self.item.NewToolTip.emit()
 
+    def set_call(self, call):
+        if call == self._call:
+            return
+        self._call = call
+        self._revision += 1
+        self.menu.LayoutUpdated.emit(self._revision, 0)
+
+    def close(self):
+        try:
+            self.bus.disconnect()
+        except Exception:
+            pass
+
     def activate(self, item_id):
         if item_id == 1:
             self.open_window()
@@ -301,13 +451,37 @@ class PhoneTray:
             self.window.session.stop()
         elif item_id == 4:
             self.window._quit()
+        elif item_id == 10:
+            self.window.session.call_action("answer")
+        elif item_id == 11:
+            self.window.session.call_action("silence")
+        elif item_id == 12:
+            self.window.session.call_action("end")
+        elif item_id == 20:
+            self.window.session.set_ringer("2")
+        elif item_id == 21:
+            self.window.session.set_ringer("0")
 
     def layout(self):
+        entries = [(1, "Open")]
+        call = self._call
+        if call:
+            state = call.get("state")
+            is_cell = call.get("source") == "phone"
+            if state == "ringing":
+                if is_cell:
+                    entries.append((10, "Answer call"))
+                entries.append((11, "Silence ringer"))
+                if is_cell:
+                    entries.append((12, "Decline call"))
+            elif is_cell:
+                entries.append((12, "End call"))
+        entries.extend([(2, "Start display"), (3, "Stop display"), (20, "Phone: Ring"), (21, "Phone: Silent"), (4, "Quit")])
         children = []
-        for item_id, label in self.ENTRIES:
+        for item_id, label in entries:
             props = {"label": Variant("s", label), "enabled": Variant("b", True)}
             children.append(Variant("(ia{sv}av)", (item_id, props, [])))
-        return 1, (0, {"children-display": Variant("s", "submenu")}, children)
+        return self._revision, (0, {"children-display": Variant("s", "submenu")}, children)
 
 
 @dbus_interface("org.kde.StatusNotifierItem")
@@ -381,6 +555,10 @@ class TrayMenu:
     def __init__(self, tray):
         self.tray = tray
 
+    @dbus_signal
+    def LayoutUpdated(self, revision: UInt32, parent: Int):
+        pass
+
     @returns_multiple_arguments
     def GetLayout(self, parentId: Int, recursionDepth: Int, propertyNames: List[Str]) -> Tuple[UInt32, Tuple[Int, Structure, List[Variant]]]:
         return self.tray.layout()
@@ -428,6 +606,10 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.session.configure(self.settings)
         self._size_ready = False
         self._size_timer = 0
+        self._pulse_id = 0
+        self._minute_id = 0
+        self._destroyed = False
+        self._quitting = False
         self._prepare_window_size()
         self._loading = True
         self._hold = None
@@ -436,6 +618,15 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._default_bright = self.settings.get("brightness")
         self._phone_guard = False
         self._phone_hold = 0
+        self._last_call_key = None
+        self._last_missed_key = None
+        self._last_otp_key = None
+        self._log_loading = False
+        self._log_timer = 0
+        self._latest_otp_code = ""
+        self._media_paused = False
+        self._notifier = _DesktopNotifier(self._on_notif_action)
+        self._media = _MediaPauser()
         self._external = False
         self._pulse_n = 0
         self._preview_style = None
@@ -456,6 +647,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         shell.set_margin_top(12)
         shell.set_margin_bottom(12)
         shell.pack_start(self._build_header(), False, False, 0)
+        shell.pack_start(self._build_call_banner(), False, False, 0)
 
         self.stack = Gtk.Stack()
         self.stack.set_hexpand(True)
@@ -475,10 +667,11 @@ class ControlWindow(Gtk.ApplicationWindow):
         self._draw_preview()
         self._paint()
         self.connect("delete-event", self._on_close)
+        self.connect("destroy", self._on_destroy)
         self.connect("map-event", lambda *_: self._place_on_desk())
         self.connect("size-allocate", self._on_window_size)
         self._tray()
-        GLib.timeout_add(250, self._pulse)
+        self._pulse_id = GLib.timeout_add(250, self._pulse)
         self._schedule_minute()
         self.show_all()
         GLib.timeout_add(200, self._shown)
@@ -527,6 +720,10 @@ class ControlWindow(Gtk.ApplicationWindow):
 
     def _show_view(self, name):
         self.stack.set_visible_child_name(name)
+        if name == "phone":
+            self._refresh_log()
+            if not self._log_timer:
+                self._log_timer = GLib.timeout_add_seconds(30, self._log_tick)
         for key, button in self._nav_buttons.items():
             context = button.get_style_context()
             if key == name:
@@ -572,13 +769,82 @@ class ControlWindow(Gtk.ApplicationWindow):
         row.pack_start(chips, False, False, 0)
         return row, buttons
 
+    def _build_call_banner(self):
+        self._call_card = Gtk.Box(spacing=12)
+        self._call_card.get_style_context().add_class("call-card")
+        self._call_card.set_margin_top(2)
+        self._call_card.set_margin_bottom(2)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        info.set_margin_start(14)
+        info.set_margin_top(10)
+        info.set_margin_bottom(10)
+        info.set_hexpand(True)
+
+        self._call_badge = Gtk.Label(label="Incoming call", xalign=0)
+        self._call_badge.get_style_context().add_class("call-badge")
+        self._call_caller = Gtk.Label(label="—", xalign=0)
+        self._call_caller.get_style_context().add_class("call-title")
+        self._call_caller.set_ellipsize(Pango.EllipsizeMode.END)
+        self._call_detail = Gtk.Label(label="", xalign=0)
+        self._call_detail.get_style_context().add_class("detail")
+        self._call_detail.set_ellipsize(Pango.EllipsizeMode.END)
+
+        info.pack_start(self._call_badge, False, False, 0)
+        info.pack_start(self._call_caller, False, False, 0)
+        info.pack_start(self._call_detail, False, False, 0)
+        self._call_card.pack_start(info, True, True, 0)
+
+        actions = Gtk.Box(spacing=6)
+        actions.set_valign(Gtk.Align.CENTER)
+        actions.set_margin_end(14)
+
+        self._btn_silence = Gtk.Button(label="Silence")
+        self._btn_silence.get_style_context().add_class("ghost")
+        self._btn_silence.connect("clicked", lambda *_: self.session.call_action("silence"))
+
+        self._btn_answer = Gtk.Button(label="Answer")
+        self._btn_answer.get_style_context().add_class("primary")
+        self._btn_answer.connect("clicked", lambda *_: self.session.call_action("answer"))
+
+        self._btn_end = Gtk.Button(label="Decline")
+        self._btn_end.get_style_context().add_class("call-end")
+        self._btn_end.connect("clicked", lambda *_: self.session.call_action("end"))
+
+        self._btn_dismiss = Gtk.Button(label="Dismiss")
+        self._btn_dismiss.get_style_context().add_class("ghost")
+        self._btn_dismiss.connect("clicked", lambda *_: self.session.clear_missed_call())
+
+        actions.pack_start(self._btn_silence, False, False, 0)
+        actions.pack_start(self._btn_answer, False, False, 0)
+        actions.pack_start(self._btn_end, False, False, 0)
+        actions.pack_start(self._btn_dismiss, False, False, 0)
+        self._call_card.pack_start(actions, False, False, 0)
+
+        self._call_card.show_all()
+        self._call_card.hide()
+        self._call_card.set_no_show_all(True)
+        for widget in (
+            self._call_detail,
+            self._btn_silence,
+            self._btn_answer,
+            self._btn_end,
+            self._btn_dismiss,
+        ):
+            widget.set_no_show_all(True)
+        return self._call_card
+
     def _build_phone_view(self):
         card, box = self._card()
         battery, self._battery_label = self._fact("Battery")
         sim, self._sim_label = self._fact("SIM")
+        call_fact, self._call_fact_label = self._fact("Call")
+        conn_fact, self._conn_label = self._fact("Link")
         facts = Gtk.Box(spacing=18)
         facts.pack_start(battery, False, False, 0)
         facts.pack_start(sim, False, False, 0)
+        facts.pack_start(call_fact, False, False, 0)
+        facts.pack_start(conn_fact, False, False, 0)
         box.pack_start(facts, False, False, 0)
 
         sound, self._sound_chips = self._labeled_row("Sound", self._labeled("sounds"), None, self._pick_sound)
@@ -593,18 +859,89 @@ class ControlWindow(Gtk.ApplicationWindow):
         box.pack_start(quiet, False, False, 0)
         box.pack_start(limit, False, False, 0)
 
-        row = Gtk.Box(spacing=8)
-        name = Gtk.Label(label="Keep the phone on this screen", xalign=0)
+        msg_row = Gtk.Box(spacing=8)
+        msg_kicker = kicker("Latest")
+        msg_kicker.set_valign(Gtk.Align.CENTER)
+        self._msg_label = Gtk.Label(label="—", xalign=0)
+        self._msg_label.get_style_context().add_class("quiet")
+        self._msg_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self._msg_label.set_hexpand(True)
+        self._otp_copy_btn = Gtk.Button(label="Copy OTP")
+        self._otp_copy_btn.get_style_context().add_class("ghost")
+        self._otp_copy_btn.connect("clicked", lambda *_: self._copy_otp(self._latest_otp_code))
+        msg_row.pack_start(msg_kicker, False, False, 0)
+        msg_row.pack_start(self._msg_label, True, True, 0)
+        msg_row.pack_start(self._otp_copy_btn, False, False, 0)
+        self._otp_copy_btn.hide()
+        self._otp_copy_btn.set_no_show_all(True)
+
+        switches = Gtk.Box(spacing=16)
         self.phone_lock = Gtk.Switch()
         self.phone_lock.set_active(bool(self.settings.get("phone_lock")))
         self.phone_lock.set_valign(Gtk.Align.CENTER)
         self.phone_lock.connect("notify::active", self._on_phone_lock)
-        row.pack_start(name, False, False, 0)
-        row.pack_start(self.phone_lock, False, False, 0)
-        box.pack_start(row, False, False, 0)
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        lock_box = Gtk.Box(spacing=8)
+        lock_box.pack_start(Gtk.Label(label="Keep phone on this screen", xalign=0), False, False, 0)
+        lock_box.pack_start(self.phone_lock, False, False, 0)
+
+        self.pause_media = Gtk.Switch()
+        self.pause_media.set_active(bool(self.settings.get("pause_media", True)))
+        self.pause_media.set_valign(Gtk.Align.CENTER)
+        self.pause_media.connect("notify::active", self._on_switch)
+        media_box = Gtk.Box(spacing=8)
+        media_box.pack_start(Gtk.Label(label="Pause media on call", xalign=0), False, False, 0)
+        media_box.pack_start(self.pause_media, False, False, 0)
+
+        self.auto_copy_otp = Gtk.Switch()
+        self.auto_copy_otp.set_active(bool(self.settings.get("auto_copy_otp", True)))
+        self.auto_copy_otp.set_valign(Gtk.Align.CENTER)
+        self.auto_copy_otp.connect("notify::active", self._on_switch)
+        otp_box = Gtk.Box(spacing=8)
+        otp_box.pack_start(Gtk.Label(label="Auto-copy OTP", xalign=0), False, False, 0)
+        otp_box.pack_start(self.auto_copy_otp, False, False, 0)
+
+        switches.pack_start(lock_box, False, False, 0)
+        switches.pack_start(media_box, False, False, 0)
+        switches.pack_start(otp_box, False, False, 0)
+        box.pack_start(switches, False, False, 0)
+
+        wifi_card, wifi_box = self._card()
+        wifi_row = Gtk.Box(spacing=8)
+        wifi_kicker = kicker("Wi-Fi ADB")
+        wifi_kicker.set_valign(Gtk.Align.CENTER)
+        self._wifi_entry = Gtk.Entry()
+        self._wifi_entry.set_placeholder_text("Phone IP (e.g. 192.168.1.50)")
+        self._wifi_entry.set_width_chars(22)
+        self._wifi_enable_btn = Gtk.Button(label="Enable over USB")
+        self._wifi_enable_btn.get_style_context().add_class("ghost")
+        self._wifi_enable_btn.connect("clicked", lambda *_: self.session.enable_wireless_adb())
+        self._wifi_connect_btn = Gtk.Button(label="Connect")
+        self._wifi_connect_btn.get_style_context().add_class("ghost")
+        self._wifi_connect_btn.connect(
+            "clicked", lambda *_: self.session.connect_wireless(self._wifi_entry.get_text())
+        )
+        self._wifi_disconnect_btn = Gtk.Button(label="Disconnect")
+        self._wifi_disconnect_btn.get_style_context().add_class("ghost")
+        self._wifi_disconnect_btn.connect("clicked", lambda *_: self.session.disconnect_wireless())
+        wifi_row.pack_start(wifi_kicker, False, False, 0)
+        wifi_row.pack_start(self._wifi_entry, True, True, 0)
+        wifi_row.pack_start(self._wifi_enable_btn, False, False, 0)
+        wifi_row.pack_start(self._wifi_connect_btn, False, False, 0)
+        wifi_row.pack_start(self._wifi_disconnect_btn, False, False, 0)
+        self._wifi_status_label = Gtk.Label(
+            label="Plug in USB and click Enable over USB to keep call alerts working wirelessly.",
+            xalign=0,
+        )
+        self._wifi_status_label.get_style_context().add_class("detail")
+        self._wifi_status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        wifi_box.pack_start(wifi_row, False, False, 0)
+        wifi_box.pack_start(self._wifi_status_label, False, False, 0)
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         page.set_valign(Gtk.Align.START)
         page.pack_start(card, False, False, 0)
+        page.pack_start(wifi_card, False, False, 0)
+        page.pack_start(self._build_log_view(), False, False, 0)
         return page
 
     def _show_profile(self, ringer, zen):
@@ -632,6 +969,7 @@ class ControlWindow(Gtk.ApplicationWindow):
     def _on_phone_lock(self, switch, *_args):
         if self._loading or self._phone_guard:
             return
+        self._phone_hold = time.monotonic() + 1.6
         self.persist()
         self.session.set_phone_lock(switch.get_active())
 
@@ -968,6 +1306,128 @@ class ControlWindow(Gtk.ApplicationWindow):
         box.pack_start(tools, False, False, 0)
         return card
 
+    def _build_log_view(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        top = Gtk.Box(spacing=8)
+        self._log_status = Gtk.Label(label="", xalign=0)
+        self._log_status.get_style_context().add_class("faint")
+        top.pack_start(self._log_status, True, True, 0)
+        refresh = Gtk.Button(label="Refresh")
+        refresh.get_style_context().add_class("link")
+        refresh.connect("clicked", lambda *_: self._refresh_log())
+        top.pack_end(refresh, False, False, 0)
+        page.pack_start(top, False, False, 0)
+        columns = Gtk.Box(spacing=12, homogeneous=True)
+        self._log_calls = self._log_column(columns, "CALL LOG")
+        self._log_notifs = self._log_column(columns, "NOTIFICATIONS")
+        page.pack_start(columns, True, True, 0)
+        return page
+
+    def _log_column(self, parent, title):
+        shell, box = self._card()
+        box.pack_start(kicker(title), False, False, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.set_min_content_height(260)
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        scroll.add(rows)
+        box.pack_start(scroll, True, True, 0)
+        parent.pack_start(shell, True, True, 0)
+        return rows
+
+    def _log_tick(self):
+        if self._destroyed or self.stack.get_visible_child_name() != "phone":
+            self._log_timer = 0
+            return False
+        self._refresh_log()
+        return True
+
+    def _refresh_log(self):
+        if self._log_loading:
+            return
+        self._log_loading = True
+        self._log_status.set_text("Reading from phone…")
+        self.session.fetch_phone_log(self._on_phone_log)
+
+    @staticmethod
+    def _log_time(ms):
+        if not ms:
+            return ""
+        stamp = datetime.fromtimestamp(ms / 1000)
+        if stamp.date() == datetime.now().date():
+            return stamp.strftime("%H:%M")
+        return stamp.strftime("%d %b %H:%M")
+
+    @staticmethod
+    def _log_row(icon, heading, detail, when):
+        row = Gtk.Box(spacing=8)
+        image = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU)
+        image.set_valign(Gtk.Align.START)
+        row.pack_start(image, False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        top = Gtk.Box(spacing=6)
+        title = Gtk.Label(label=heading, xalign=0)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        top.pack_start(title, True, True, 0)
+        stamp = Gtk.Label(label=when, xalign=1)
+        stamp.get_style_context().add_class("faint")
+        top.pack_end(stamp, False, False, 0)
+        text.pack_start(top, False, False, 0)
+        if detail:
+            sub = Gtk.Label(label=detail, xalign=0)
+            sub.get_style_context().add_class("faint")
+            sub.set_line_wrap(True)
+            sub.set_lines(2)
+            sub.set_ellipsize(Pango.EllipsizeMode.END)
+            sub.set_max_width_chars(40)
+            text.pack_start(sub, False, False, 0)
+        row.pack_start(text, True, True, 0)
+        return row
+
+    @staticmethod
+    def _log_fill(box, rows, empty):
+        for child in box.get_children():
+            box.remove(child)
+        if not rows:
+            label = Gtk.Label(label=empty, xalign=0)
+            label.get_style_context().add_class("faint")
+            box.pack_start(label, False, False, 0)
+        for row in rows:
+            box.pack_start(row, False, False, 0)
+        box.show_all()
+
+    def _on_phone_log(self, result):
+        self._log_loading = False
+        if self._destroyed:
+            return False
+        icons = {
+            "Incoming": "call-incoming-symbolic",
+            "Outgoing": "call-outgoing-symbolic",
+            "Missed": "call-missed-symbolic",
+            "Rejected": "call-stop-symbolic",
+            "Blocked": "action-unavailable-symbolic",
+        }
+        calls = []
+        for call in result["calls"]:
+            who = call["name"] or call["number"] or "Unknown"
+            detail = call["type"]
+            if call["name"] and call["number"]:
+                detail += f"  ·  {call['number']}"
+            if call["duration"]:
+                minutes, seconds = divmod(call["duration"], 60)
+                detail += f"  ·  {minutes}:{seconds:02d}"
+            calls.append(self._log_row(icons.get(call["type"], "call-start-symbolic"), who, detail, self._log_time(call["date_ms"])))
+        notifs = []
+        for item in result["notifications"]:
+            heading = f"{item['app']}: {item['title']}" if item["title"] else item["app"]
+            notifs.append(self._log_row("preferences-system-notifications-symbolic", heading, item["text"], self._log_time(item["time_ms"])))
+        self._log_fill(self._log_calls, calls, "No calls found.")
+        self._log_fill(self._log_notifs, notifs, "No notifications on the phone.")
+        status = result["error"] or f"Updated {datetime.now().strftime('%H:%M:%S')}"
+        self._log_status.set_text(status)
+        return False
+
     def _build_todo_view(self):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         page.set_valign(Gtk.Align.START)
@@ -1004,6 +1464,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         return chip
 
     def _shown(self):
+        if self._destroyed:
+            return False
         self._place_on_desk()
         self._loading = False
         self._draw_preview()
@@ -1101,9 +1563,36 @@ class ControlWindow(Gtk.ApplicationWindow):
         self.hide()
         return True
 
+    def _on_destroy(self, *_args):
+        self._destroyed = True
+        for attr in ("_pulse_id", "_minute_id", "_size_timer"):
+            source = getattr(self, attr, 0)
+            if source:
+                GLib.source_remove(source)
+                setattr(self, attr, 0)
+
     def _quit(self):
-        self.session.stop()
-        self.get_application().quit()
+        if self._quitting:
+            return
+        self._quitting = True
+        self.hide()
+        self._on_destroy()
+        self._notifier.close_ringing()
+        if self._media_paused:
+            self._media_paused = False
+            self._media.resume()
+        if self.tray is not None:
+            self.tray.close()
+
+        def finish():
+            try:
+                self.session.shutdown()
+            finally:
+                app = self.get_application()
+                if app is not None:
+                    GLib.idle_add(app.quit)
+
+        threading.Thread(target=finish, daemon=False).start()
 
     def _toggle_password(self, _button):
         show = not self.password.get_visibility()
@@ -1144,6 +1633,8 @@ class ControlWindow(Gtk.ApplicationWindow):
         return True
 
     def _after_weather(self):
+        if self._destroyed:
+            return False
         self._preview_style = None
         self._draw_preview()
         return False
@@ -1187,6 +1678,8 @@ class ControlWindow(Gtk.ApplicationWindow):
             "clock": self.show_clock.get_active(),
             "stay_awake": self.stay.get_active(),
             "phone_lock": self.phone_lock.get_active(),
+            "pause_media": self.pause_media.get_active(),
+            "auto_copy_otp": self.auto_copy_otp.get_active(),
             "autostart": self.autostart.get_active(),
             "hour12": self.hour12.get_active(),
             "face": self._face,
@@ -1268,6 +1761,8 @@ class ControlWindow(Gtk.ApplicationWindow):
             self._start()
 
     def _on_session(self, payload):
+        if self._destroyed:
+            return False
         self._paint(payload)
         return False
 
@@ -1300,8 +1795,7 @@ class ControlWindow(Gtk.ApplicationWindow):
         else:
             action = "Start"
         self.state_label.set_text(action)
-        if self.tray is not None:
-            self.tray.set_detail(status.get(state, state))
+        base_status = status.get(state, state)
         if state == "error":
             self._set_dot("bad")
         elif state in ("running", "starting") or self._external:
@@ -1334,8 +1828,19 @@ class ControlWindow(Gtk.ApplicationWindow):
         bright_max = payload.get("bright_max")
         if bright_max:
             self._apply_bright_max(bright_max)
+        auto = bool(payload.get("auto_brightness"))
+        self.bright.set_sensitive(not auto)
+        self.bright.set_tooltip_text("Auto-brightness is on. Turn it off on the phone to set brightness here." if auto else None)
         bright = payload.get("brightness")
-        if bright is not None and time.monotonic() >= self._bright_hold:
+        if auto and not payload.get("idle"):
+            if bright is not None:
+                self._loading = True
+                self.bright.set_value(max(0, min(max(1, int(self._bright_max)), int(bright))))
+                self._loading = False
+            self.bright_value.set_text("Auto")
+        elif bright is not None and time.monotonic() >= self._bright_hold:
+            if not payload.get("idle") and int(bright) > 30:
+                self._default_bright = int(bright)
             self._loading = True
             ceiling = max(1, int(self._bright_max))
             self.bright.set_value(max(0, min(ceiling, int(bright))))
@@ -1367,6 +1872,174 @@ class ControlWindow(Gtk.ApplicationWindow):
                 for chip in self._limit_chips:
                     chip.mark(chip.value == limit)
                 self._phone_guard = False
+        if time.monotonic() >= self._phone_hold and "phone_lock" in payload:
+            locked_on_phone = bool(payload["phone_lock"])
+            if self.phone_lock.get_active() != locked_on_phone:
+                self._phone_guard = True
+                self.phone_lock.set_active(locked_on_phone)
+                self.settings["phone_lock"] = locked_on_phone
+                self._phone_guard = False
+        self._paint_call(payload.get("call"), payload.get("missed_call"), base_status)
+        self._paint_messages_and_wireless(payload)
+
+    def _on_notif_action(self, action_key):
+        if action_key == "default":
+            self.show()
+            self.deiconify()
+            self.present()
+        elif action_key in ("answer", "silence", "end"):
+            self.session.call_action(action_key)
+
+    def _copy_otp(self, code):
+        if not code:
+            return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        if clipboard is not None:
+            clipboard.set_text(str(code), -1)
+            clipboard.store()
+
+    def _paint_call(self, call, missed_call, base_status):
+        card_ctx = self._call_card.get_style_context()
+        badge_ctx = self._call_badge.get_style_context()
+        if self.tray is not None:
+            self.tray.set_call(call)
+
+        if not call:
+            self._notifier.close_ringing()
+            self._last_call_key = None
+            if self._media_paused:
+                self._media_paused = False
+                threading.Thread(target=self._media.resume, daemon=True).start()
+            card_ctx.remove_class("ringing")
+            if missed_call:
+                card_ctx.add_class("missed")
+                badge_ctx.add_class("missed")
+                at = missed_call.get("at")
+                badge = f"Missed call · {at}" if at else "Missed call"
+                caller = missed_call.get("caller") or "Unknown"
+                detail = missed_call.get("detail") or ""
+                self._call_badge.set_text(badge)
+                self._call_caller.set_text(caller)
+                self._call_detail.set_text(detail)
+                self._call_detail.set_visible(bool(detail))
+                self._btn_silence.set_visible(False)
+                self._btn_answer.set_visible(False)
+                self._btn_end.set_visible(False)
+                self._btn_dismiss.set_visible(True)
+                self._call_card.show()
+                self._call_fact_label.set_text(f"Missed · {caller}")
+                if self.tray is not None:
+                    self.tray.set_detail(f"Missed call: {caller}")
+                mkey = missed_call.get("key")
+                if mkey and mkey != self._last_missed_key:
+                    self._last_missed_key = mkey
+                    self._notifier.notify_info(
+                        f"Missed call: {caller}",
+                        detail or f"Missed at {at}" if at else "Missed phone call",
+                        icon="call-missed",
+                    )
+            else:
+                card_ctx.remove_class("missed")
+                badge_ctx.remove_class("missed")
+                self._call_card.hide()
+                self._call_fact_label.set_text("Idle" if self._battery_label.get_text() != "—" else "—")
+                if self.tray is not None:
+                    self.tray.set_detail(base_status)
+            return
+
+        card_ctx.remove_class("missed")
+        badge_ctx.remove_class("missed")
+        self._last_missed_key = None
+
+        call_state = call.get("state") or "ringing"
+        badge_map = {
+            "ringing": "Incoming call",
+            "dialing": "Dialing",
+            "active": "On call",
+        }
+        badge = badge_map.get(call_state, "Call")
+        if call_state == "active" and call.get("started_at"):
+            secs = max(0, int(time.time() - float(call["started_at"])))
+            badge = f"On call · {secs // 60:02d}:{secs % 60:02d}"
+
+        caller = " ".join(str(call.get("caller") or "Unknown").split())
+        detail = " ".join(str(call.get("detail") or "").split())
+        is_cellular = call.get("source") == "phone"
+
+        if call_state == "ringing":
+            card_ctx.add_class("ringing")
+        else:
+            card_ctx.remove_class("ringing")
+            self._notifier.close_ringing()
+
+        self._call_badge.set_text(badge)
+        self._call_caller.set_text(caller)
+        self._call_detail.set_text(detail)
+        self._call_detail.set_visible(bool(detail))
+
+        ringing = call_state == "ringing"
+        self._btn_silence.set_visible(ringing)
+        self._btn_answer.set_visible(ringing and is_cellular)
+        self._btn_end.set_label("Decline" if ringing else "End")
+        self._btn_end.set_visible(is_cellular)
+        self._btn_dismiss.set_visible(False)
+        self._call_card.show()
+
+        self._call_fact_label.set_text(f"{badge} · {caller}")
+        if self.tray is not None:
+            self.tray.set_detail(f"{badge}: {caller}")
+
+        if self.pause_media.get_active() and not self._media_paused:
+            self._media_paused = True
+            threading.Thread(target=self._media.pause, daemon=True).start()
+
+        key = call.get("key")
+        if ringing and key and key != self._last_call_key:
+            self._last_call_key = key
+            self._notifier.notify_ringing(call)
+
+    def _paint_messages_and_wireless(self, payload):
+        otp = payload.get("otp")
+        messages = payload.get("messages") or []
+        if otp and otp.get("code"):
+            code = str(otp["code"])
+            self._latest_otp_code = code
+            self._msg_label.set_text(f"OTP {code}  ·  {otp.get('sender') or otp.get('app')}")
+            self._otp_copy_btn.set_visible(True)
+            okey = otp.get("key")
+            if okey and okey != self._last_otp_key:
+                self._last_otp_key = okey
+                if self.auto_copy_otp.get_active():
+                    self._copy_otp(code)
+                    self._notifier.notify_info(
+                        f"OTP copied: {code}",
+                        f"From {otp.get('sender') or otp.get('app')}",
+                    )
+        elif messages:
+            latest = messages[0]
+            self._latest_otp_code = ""
+            self._otp_copy_btn.set_visible(False)
+            sender = " ".join(str(latest.get("sender") or "").split())
+            app_name = " ".join(str(latest.get("app") or "").split())
+            text = " ".join(str(latest.get("text") or "").split())
+            self._msg_label.set_text(f"{sender} ({app_name}): {text}")
+        else:
+            self._latest_otp_code = ""
+            self._otp_copy_btn.set_visible(False)
+            self._msg_label.set_text("—")
+
+        wireless = payload.get("wireless") or {}
+        mode = wireless.get("mode") or "none"
+        target = wireless.get("target") or ""
+        status = wireless.get("status") or ""
+        mode_labels = {"usb": "USB", "wifi": f"Wi-Fi ({target})" if target else "Wi-Fi", "none": "Offline"}
+        self._conn_label.set_text(mode_labels.get(mode, mode))
+        if target and not self._wifi_entry.get_text().strip() and not self._wifi_entry.has_focus():
+            self._wifi_entry.set_text(target)
+        self._wifi_enable_btn.set_sensitive(mode == "usb")
+        self._wifi_disconnect_btn.set_sensitive(mode == "wifi" or bool(target))
+        if status:
+            self._wifi_status_label.set_text(status)
 
     def _draw_preview(self):
         try:
@@ -1408,19 +2081,27 @@ class ControlWindow(Gtk.ApplicationWindow):
             return
 
     def _schedule_minute(self):
+        if self._destroyed:
+            return
         now = datetime.now()
         wait = (60 - now.second) * 1000 - now.microsecond // 1000 + 40
         if wait < 40:
             wait = 40
-        GLib.timeout_add(wait, self._on_minute)
+        self._minute_id = GLib.timeout_add(wait, self._on_minute)
 
     def _on_minute(self):
+        self._minute_id = 0
+        if self._destroyed:
+            return False
         self._preview_style = None
         self._draw_preview()
         self._schedule_minute()
         return False
 
     def _pulse(self):
+        if self._destroyed:
+            self._pulse_id = 0
+            return False
         self._pulse_n += 1
         self.session.tick()
         self._paint()
@@ -1460,6 +2141,16 @@ def main():
     if settings is not None:
         settings.set_property("gtk-application-prefer-dark-theme", True)
     app = PhoneApp()
+
+    def _on_signal():
+        if app.window is not None:
+            app.window._quit()
+        else:
+            app.quit()
+        return False
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, _on_signal)
     return app.run(sys.argv)
 
 

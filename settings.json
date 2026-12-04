@@ -28,6 +28,34 @@
     {
       "secs": 600,
       "label": "10m"
+    },
+    {
+      "secs": 900,
+      "label": "15m"
+    },
+    {
+      "secs": 1200,
+      "label": "20m"
+    },
+    {
+      "secs": 1500,
+      "label": "25m"
+    },
+    {
+      "secs": 1800,
+      "label": "30m"
+    },
+    {
+      "secs": 2100,
+      "label": "35m"
+    },
+    {
+      "secs": 2400,
+      "label": "40m"
+    },
+    {
+      "secs": 2700,
+      "label": "45m"
     }
   ],
   "mode": "dim",
@@ -115,8 +143,8 @@
     "#7eb0d4",
     "#c4a4d4"
   ],
-  "brightness": 17205,
-  "dim_floor": 1500,
+  "brightness": 8355,
+  "dim_floor": 2500,
   "sounds": [
     {
       "id": "2",
@@ -175,7 +203,7 @@
     }
   ],
   "window_width": 960,
-  "window_height": 651,
+  "window_height": 675,
   "motion": "points",
   "motions": [
     {
@@ -220,5 +248,7 @@
       "id": "weather",
       "label": "Weather"
     }
-  ]
+  ],
+  "pause_media": true,
+  "auto_copy_otp": true
 }

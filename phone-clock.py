@@ -721,6 +721,80 @@ ACCENTS = (
     (196, 164, 212),
 )
 
+CALL_FILE = Path("/tmp/phone-screen.call")
+_call_cache = None
+_call_mtime = None
+
+
+def active_call():
+    """Read live call overlay state from CALL_FILE, cached by mtime."""
+    global _call_cache, _call_mtime
+    try:
+        mtime = CALL_FILE.stat().st_mtime
+    except OSError:
+        _call_cache = None
+        _call_mtime = None
+        return None
+    if mtime != _call_mtime:
+        try:
+            _call_cache = json.loads(CALL_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _call_cache = None
+        _call_mtime = mtime
+    return _call_cache
+
+
+def draw_call_overlay(image, call):
+    """Draw a minimal incoming/active/missed call indicator in the top-right corner."""
+    if not isinstance(call, dict):
+        return
+    state = call.get("state") or "ringing"
+    caller = str(call.get("caller") or "Call")
+    detail = str(call.get("detail") or "")
+    width, height = image.size
+    s = height / 540.0
+    draw = ImageDraw.Draw(image)
+    kicker_face = font(max(13, 14 * s), 600)
+    title_face = font(max(18, 23 * s), 560)
+    sub_face = font(max(13, 15 * s), 440)
+    pad = 32 * s
+    max_w = min(width * 0.42, 420 * s)
+
+    if state == "active":
+        started = call.get("started_at")
+        elapsed = ""
+        if started:
+            secs = max(0, int(time.time() - float(started)))
+            elapsed = f" · {secs // 60:02d}:{secs % 60:02d}"
+        kicker = f"ON CALL{elapsed}"
+        bar_color = (143, 181, 154, 255)
+    elif state == "missed":
+        at = call.get("at")
+        kicker = f"MISSED CALL · {at}" if at else "MISSED CALL"
+        bar_color = (224, 138, 106, 255)
+    elif state == "dialing":
+        kicker = "DIALING"
+        bar_color = (231, 211, 176, 255)
+    else:
+        kicker = "INCOMING CALL"
+        bar_color = (231, 211, 176, 255)
+
+    rx = width - pad
+    kicker_track = 1.6 * s
+    k_w = text_width(kicker, kicker_face, kicker_track)
+    draw_tracked(draw, kicker, rx - k_w, pad, kicker_face, bar_color, kicker_track, anchor="lt")
+    k_box = kicker_face.getbbox(kicker, anchor="lt")
+    y = pad + (k_box[3] - k_box[1]) + 10 * s
+    caller_line = fit_line(caller, title_face, max_w)
+    draw.text((rx, y), caller_line, font=title_face, fill=INK, anchor="rt")
+    t_box = title_face.getbbox(caller_line, anchor="lt")
+    y2 = y + (t_box[3] - t_box[1]) + 6 * s
+    if detail:
+        draw.text((rx, y2), fit_line(detail, sub_face, max_w), font=sub_face, fill=MUTED, anchor="rt")
+    bar_x = rx + 12 * s
+    mark = max(2, int(round(3 * s)))
+    draw.line((bar_x, pad, bar_x, y2 + (14 * s if detail else 0)), fill=bar_color, width=mark)
+
 
 def blend(a, b, u):
     return tuple(int(a[i] + (b[i] - a[i]) * u) for i in range(3)) + (255,)
@@ -1429,17 +1503,30 @@ def weather_case(code):
         return "cloud", "Partly cloudy"
     if code == 3:
         return "cloud", "Overcast"
-    if code in (45, 48):
+    if code == 48:
+        return "frost", "Rime"
+    if code == 45:
         return "fog", "Fog"
-    if code in (51, 53, 55, 56, 57):
+    if code in (56, 57):
+        return "ice", "Freezing drizzle"
+    if code in (51, 53, 55):
         return "drizzle", "Drizzle"
-    if code in (61, 63, 65, 66, 67, 80, 81, 82):
+    if code in (66, 67):
+        return "ice", "Freezing rain"
+    if code in (61, 63, 65, 80, 81, 82):
         return "rain", "Rain"
     if code in (71, 73, 75, 77, 85, 86):
         return "snow", "Snow"
     if code in (95, 96, 99):
         return "storm", "Storm"
     return "cloud", "Cloudy"
+
+
+def _celsius(report):
+    try:
+        return float(report.get("temperature"))
+    except (TypeError, ValueError):
+        return None
 
 
 def weather_scene(report):
@@ -1452,16 +1539,31 @@ def weather_scene(report):
         windy = float(report.get("wind")) >= 25
     except (TypeError, ValueError):
         windy = False
+    temp = _celsius(report)
+    # Plains of India, where this place is. Cold day is 16° or below,
+    # a cold wave is 10° or below, heat starts at 40°, and severe heat at 45°.
+    degree = None if temp is None else round(temp)
+    icy = temp is not None and temp <= 0
     if kind == "storm":
         return "storm", label, (186, 206, 255, 255)
+    if kind == "snow":
+        return "snow", label, (230, 236, 244, 255)
+    if kind == "ice" or (icy and kind in ("rain", "drizzle")):
+        return "ice", label if kind == "ice" else "Freezing rain", (198, 220, 236, 255)
+    if kind == "frost" or (degree is not None and degree <= 10 and kind in ("clear", "fair", "cloud", "fog")):
+        return "frost", label if kind == "frost" else "Cold wave", (186, 214, 232, 255)
     if kind == "rain":
         return "rain", label, (126, 186, 232, 255)
     if kind == "drizzle":
         return "drizzle", label, (168, 206, 228, 255)
-    if kind == "snow":
-        return "snow", label, (230, 236, 244, 255)
     if kind == "fog":
         return "fog", label, (176, 180, 184, 255)
+    if degree is not None and degree >= 45 and kind in ("clear", "fair", "cloud"):
+        return "scorch", "Severe heat", (255, 228, 186, 255)
+    if degree is not None and degree >= 40 and kind in ("clear", "fair", "cloud"):
+        return "heat", "Heat", (255, 196, 120, 255)
+    if degree is not None and degree <= 16 and kind in ("clear", "fair", "cloud"):
+        return "cold", "Cold", (176, 206, 224, 255)
     if windy:
         return "wind", "Wind", (150, 214, 186, 255)
     if kind == "clear" and day:
@@ -1471,39 +1573,6 @@ def weather_scene(report):
     if kind == "fair":
         return "fair", label, (255, 186, 110, 255)
     return "cloud", label, (186, 196, 210, 255)
-
-
-_skies = {}
-_BAYER = np.array(
-    (
-        (0, 8, 2, 10),
-        (12, 4, 14, 6),
-        (3, 11, 1, 9),
-        (15, 7, 13, 5),
-    ),
-    dtype=np.float32,
-)
-
-
-def _sky_layer(width, height, top, bottom):
-    """One pixel per step, with a light dither so an AMOLED panel does not band."""
-    key = (width, height, top, bottom)
-    cached = _skies.get(key)
-    if cached is not None:
-        return cached
-    reps_y = (height + 3) // 4
-    reps_x = (width + 3) // 4
-    thresh = (np.tile(_BAYER, (reps_y, reps_x))[:height, :width] / 16.0) - 0.5
-    ramp = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
-    channels = []
-    for index in range(3):
-        value = top[index] + (bottom[index] - top[index]) * ramp + thresh
-        channels.append(np.clip(np.rint(value), 0, 255).astype(np.uint8))
-    layer = Image.fromarray(np.dstack(channels), "RGB").convert("RGBA")
-    if len(_skies) > 6:
-        _skies.clear()
-    _skies[key] = layer
-    return layer
 
 
 def _soft_disc(image, cx, cy, radius, rgb, peak=255):
@@ -1597,8 +1666,9 @@ def _crescent(image, cx, cy, radius):
     image.alpha_composite(layer)
 
 
-def _rain(draw, width, height, t, scale, heavy=False):
+def _rain(draw, width, height, t, scale, heavy=False, rgb=None):
     count = max(28, width // (14 if heavy else 26))
+    ink = rgb if rgb is not None else ((150, 178, 204) if heavy else (176, 204, 222))
     for index in range(count):
         depth = index % 3
         length = (12 + depth * 11) * scale * (1.35 if heavy else 1)
@@ -1607,8 +1677,58 @@ def _rain(draw, width, height, t, scale, heavy=False):
         y = -length + ((t * speed + (index * 0.173) % 1) % 1) * (height + length)
         slant = length * (0.28 if heavy else 0.16)
         alpha = 70 + depth * 55
-        color = (150, 178, 204, alpha) if heavy else (176, 204, 222, alpha)
-        draw.line((x, y, x - slant, y + length), fill=color, width=1 if depth == 0 else max(1, int(scale)))
+        draw.line((x, y, x - slant, y + length), fill=ink + (alpha,), width=1 if depth == 0 else max(1, int(scale)))
+
+
+def _frost(draw, width, height, t, scale, dense=False):
+    """Ice crystals. They drift so the same pixels are not lit for long."""
+    count = max(14, width // (18 if dense else 36))
+    slide_x = drift(t + 4, max(width, 1))
+    slide_y = drift(t * 0.67 + 9, max(height * 0.55, 1))
+    for index in range(count):
+        x = (index * 89 + 13 + slide_x) % max(width, 1)
+        y = (index * 53 + 7 + slide_y) % max(height, 1)
+        arm = (2.4 + (index % 4)) * scale
+        alpha = 80 + (index % 5) * 30
+        color = (206, 226, 240, alpha)
+        draw.line((x - arm, y, x + arm, y), fill=color, width=1)
+        draw.line((x, y - arm, x, y + arm), fill=color, width=1)
+        if dense or index % 2 == 0:
+            tilt = arm * 0.72
+            draw.line((x - tilt, y - tilt, x + tilt, y + tilt), fill=color, width=1)
+            draw.line((x - tilt, y + tilt, x + tilt, y - tilt), fill=color, width=1)
+
+
+def _heat_sun(image, draw, t, width, height, scale, severe):
+    """Harsh noon sun. The field stays black; only the sun and the shimmer are lit."""
+    radius = max(18, height * (0.14 if severe else 0.11))
+    cx = radius * 2.1 + drift(t + 70, max(width - radius * 4.2, 1))
+    cy = radius * 1.6 + drift(t * 0.73 + 20, max(height * 0.36 - radius * 1.6, 1))
+    ray = (255, 236, 210, 210) if severe else (255, 210, 140, 180)
+    _rays(draw, cx, cy, radius * 1.2, radius * (2.8 if severe else 2.3), t, ray, max(2, int(round((2.4 if severe else 1.8) * scale))))
+    _soft_disc(image, cx, cy, radius * (2.4 if severe else 1.9), (255, 186, 90), peak=110 if severe else 70)
+    _soft_disc(image, cx, cy, radius, (255, 244, 220) if severe else (255, 220, 150), peak=255)
+    for index in range(7 if severe else 4):
+        y = height * (0.62 + index * 0.045) + drift(t * 0.73 + index, height * 0.04)
+        span = (90 + index * 28) * scale
+        x = ((t * (18 + index * 6) + index * 120) % (width + span)) - span
+        alpha = 50 + index * 12
+        draw.arc((x, y, x + span, y + 16 * scale), 200, 340, fill=(255, 214, 160, alpha), width=max(1, int(round(scale))))
+
+
+def _winter_light(image, draw, t, width, height, scale, day):
+    """A low, pale sun or moon. Winter light, not a warm summer disc."""
+    radius = max(12, height * 0.075)
+    cx = radius * 2.3 + drift(t + 80, max(width - radius * 4.6, 1))
+    cy = radius * 1.8 + drift(t * 0.73 + 36, max(height * 0.42 - radius * 1.8, 1))
+    if day:
+        _rays(draw, cx, cy, radius * 1.15, radius * 1.9, t, (176, 206, 224, 150), max(1, int(round(1.4 * scale))))
+        _soft_disc(image, cx, cy, radius * 1.8, (150, 186, 210), peak=46)
+        _soft_disc(image, cx, cy, radius * 0.72, (232, 240, 246), peak=230)
+        return
+    _stars(draw, width, height, t, scale)
+    _soft_disc(image, cx, cy, radius * 2.0, (140, 164, 196), peak=40)
+    _crescent(image, cx, cy, radius)
 
 
 def _snow(draw, width, height, t, scale):
@@ -1674,22 +1794,10 @@ def paint_weather(image, t):
     scale = max(0.35, height / 540.0)
     report = weather_report()
     kind = weather_scene(report)[0]
+    day = bool((report or {}).get("is_day", 1))
     draw = ImageDraw.Draw(image)
-    skies = {
-        "sun": ((16, 9, 6), (58, 30, 12)),
-        "moon": ((3, 5, 12), (14, 20, 36)),
-        "fair": ((14, 10, 8), (46, 30, 16)),
-        "cloud": ((11, 13, 18), (30, 34, 42)),
-        "fog": ((16, 17, 18), (34, 35, 36)),
-        "drizzle": ((7, 11, 16), (16, 26, 36)),
-        "rain": ((5, 9, 14), (12, 22, 34)),
-        "snow": ((9, 11, 16), (24, 28, 34)),
-        "storm": ((2, 3, 8), (7, 9, 16)),
-        "wind": ((7, 11, 12), (14, 24, 22)),
-        "wait": ((8, 8, 8), (16, 16, 16)),
-    }
-    top, bottom = skies.get(kind, skies["wait"])
-    image.paste(_sky_layer(width, height, top, bottom), (0, 0))
+    # Pure black leaves the unused AMOLED pixels off. Colour stays in the weather itself.
+    image.paste((0, 0, 0, 255), (0, 0, width, height))
     if kind == "sun":
         radius = max(18, height * 0.11)
         cx = radius * 2.4 + drift(t + 90, max(width - radius * 4.8, 1))
@@ -1722,7 +1830,21 @@ def paint_weather(image, t):
     elif kind == "rain":
         _rain(draw, width, height, t * 1.15, scale, heavy=True)
     elif kind == "snow":
+        _frost(draw, width, height, t, scale, dense=False)
         _snow(draw, width, height, t, scale)
+    elif kind == "cold":
+        _winter_light(image, draw, t, width, height, scale, day)
+        _frost(draw, width, height, t, scale, dense=False)
+    elif kind == "heat":
+        _heat_sun(image, draw, t, width, height, scale, severe=False)
+    elif kind == "scorch":
+        _heat_sun(image, draw, t, width, height, scale, severe=True)
+    elif kind == "frost":
+        _winter_light(image, draw, t, width, height, scale, day)
+        _frost(draw, width, height, t, scale, dense=True)
+    elif kind == "ice":
+        _rain(draw, width, height, t * 0.85, scale, heavy=True, rgb=(214, 228, 238))
+        _frost(draw, width, height, t, scale, dense=True)
     elif kind == "storm":
         _cloud(image, _drift(t, width, 12 * scale, 30, 140 * scale), height * 0.12 + drift(t * 0.73 + 9, height * 0.16), 130 * scale, (28, 34, 48), 220)
         _rain(draw, width, height, t, scale, heavy=True)
@@ -1934,6 +2056,7 @@ def render_clock(width, height, now, t, style=None):
         image = _weather_behind(image, t)
     _with_reading["on"] = False
     draw_tasks(image, style.get("todos"))
+    draw_call_overlay(image, style.get("call") if "call" in style else active_call())
     return image
 
 

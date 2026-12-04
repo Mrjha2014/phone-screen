@@ -1,0 +1,36 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+
+reviews:
+  profile: "assertive"
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    base_branches:
+      - "main"
+      - "prod"
+
+  path_filters:
+    - "!**/__pycache__/**"
+    - "!**/.code-review-graph/**"
+    - "!settings.json"
+    - "!weather.json"
+
+  path_instructions:
+    - path: "**/*.py"
+      instructions: |
+        This is a Linux desktop GTK 3 + PyGObject + ADB application.
+        Check for GTK main-thread safety (UI updates must go through GLib.idle_add),
+        thread synchronization around shared session/ADB state, subprocess timeouts
+        and safe argument/shell quoting, and 0600 permissions for any sensitive runtime files.
+    - path: "**/*.js"
+      instructions: |
+        This is a KDE KWin script. Check for defensive try/catch guards around
+        workspace signals, screen geometry, and timer callbacks.
+    - path: "**/*.css"
+      instructions: |
+        Ensure rules use valid GTK 3 CSS selectors and properties.
+    - path: "**/*.sh"
+      instructions: |
+        Check for proper bash quoting, `set`/exit handling, and portable path resolution.
